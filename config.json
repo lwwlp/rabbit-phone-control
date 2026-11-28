@@ -1,0 +1,6 @@
+{
+  "SCRCPY_PATH": "scrcpy\scrcpy.exe",
+  "ADB_PATH": "scrcpy\adb.exe",
+  "DEVICE_MAP": {},
+  "ADB_TIMEOUT": 5
+}

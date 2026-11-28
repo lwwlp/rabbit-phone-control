@@ -1,0 +1,1289 @@
+from PyQt6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, 
+                             QPushButton, QLabel, QFrame, QScrollArea, QDialog, QDialogButtonBox, QPlainTextEdit,
+                             QListWidget, QListWidgetItem, QTabWidget,
+                             QGraphicsDropShadowEffect, QSizePolicy, QMessageBox, QSystemTrayIcon, QMenu)
+from PyQt6.QtCore import Qt, QSize, QPropertyAnimation, QEasingCurve, QTimer, QThread, pyqtSignal, QVariantAnimation, QRect
+from PyQt6.QtGui import QFont, QIcon, QColor, QLinearGradient, QPalette, QBrush, QPainter, QPixmap, QImage
+from PyQt6.QtNetwork import QLocalServer, QLocalSocket
+import sys
+import subprocess
+import re
+import os
+import ctypes
+import time
+import hashlib
+import tempfile
+import xml.etree.ElementTree as ET
+from datetime import datetime
+
+import json
+from pathlib import Path
+
+def resource_path(relative_path):
+    """ 鑾峰彇璧勬簮鐨勭粷瀵硅矾寰勶紝鍏煎 Dev 鍜?PyInstaller """
+    try:
+        base_path = sys._MEIPASS
+    except Exception:
+        base_path = os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(base_path, relative_path)
+
+def application_dir():
+    """Directory beside the executable, or beside the source file in development."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+APP_DIR = application_dir()
+PACKAGED_SCRCPY_DIR = APP_DIR / "scrcpy"
+
+def resolve_tool_path(config_value, executable_name):
+    """Prefer the bundled official tool; allow a custom config path as fallback."""
+    bundled = PACKAGED_SCRCPY_DIR / executable_name
+    if bundled.is_file():
+        return str(bundled)
+    configured = Path(config_value)
+    if not configured.is_absolute():
+        configured = APP_DIR / configured
+    return str(configured)
+
+def validate_bundled_tools():
+    missing = [name for name in ("adb.exe", "scrcpy.exe")
+               if not (PACKAGED_SCRCPY_DIR / name).is_file()]
+    if missing:
+        expected = "\n".join(str(PACKAGED_SCRCPY_DIR / name) for name in missing)
+        raise FileNotFoundError(
+            "找不到随程序分发的 scrcpy/ADB 文件：\n" + expected +
+            "\n请从官方 Windows 发行包完整复制文件到程序目录下的 scrcpy 文件夹。"
+        )
+
+# 鍔犺浇閰嶇疆
+CONFIG_CANDIDATES = [APP_DIR / "config.json", Path(resource_path("config.json"))]
+CONFIG_FILE = next((str(path) for path in CONFIG_CANDIDATES if path.is_file()), str(APP_DIR / "config.json"))
+DEFAULT_CONFIG = {
+    "SCRCPY_PATH": r"scrcpy\scrcpy.exe",
+    "ADB_PATH": r"scrcpy\adb.exe",
+    "DEVICE_MAP": {},
+    "ADB_TIMEOUT": 5
+}
+
+def load_config():
+    if os.path.exists(CONFIG_FILE):
+        try:
+            with open(CONFIG_FILE, 'r', encoding='utf-8') as f:
+                return {**DEFAULT_CONFIG, **json.load(f)}
+        except Exception:
+            pass
+    return DEFAULT_CONFIG
+
+CONFIG = load_config()
+SCRCPY_PATH = resolve_tool_path(CONFIG["SCRCPY_PATH"], "scrcpy.exe")
+ADB_PATH = resolve_tool_path(CONFIG["ADB_PATH"], "adb.exe")
+DEVICE_MAP = CONFIG["DEVICE_MAP"]
+ADB_TIMEOUT = CONFIG["ADB_TIMEOUT"]
+
+# 鍔ㄦ€?IP 鏄犲皠 (IP -> Name)
+IP_NAME_CACHE = {}
+
+class CommandWorker(QThread):
+    """閫氱敤鐨勫悗鍙板懡浠ゆ墽琛屽櫒锛岄槻姝?UI 鍋囨"""
+    finished = pyqtSignal(object)
+    error = pyqtSignal(str)
+
+    def __init__(self, func, *args, **kwargs):
+        super().__init__()
+        self.func = func
+        self.args = args
+        self.kwargs = kwargs
+
+    def run(self):
+        try:
+            result = self.func(*self.args, **self.kwargs)
+            self.finished.emit(result)
+        except Exception as e:
+            self.error.emit(str(e))
+
+class ADBWorker(QThread):
+    """寮傛 ADB 璁惧鎵弿鍣紝鍖呭惈浼樺寲鍚庣殑瓒呮椂鍜岃嚜鎰堥€昏緫"""
+    finished = pyqtSignal(dict)
+    error = pyqtSignal(str)
+
+    def __init__(self, timeout=None):
+        super().__init__()
+        self.timeout = timeout or ADB_TIMEOUT
+
+    def run(self):
+        try:
+            grouped_devices = {}
+            for name in set(DEVICE_MAP.values()):
+                grouped_devices[name] = {"usb": None, "wifi": None, "status": "offline"}
+
+            creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+            
+            def run_adb_devices(current_timeout):
+                # 浣跨敤 subprocess.run 鎹曡幏 stdout 鍜?stderr
+                result = subprocess.run(
+                    [ADB_PATH, "devices"],
+                    capture_output=True,
+                    creationflags=creationflags,
+                    timeout=current_timeout
+                )
+                
+                # 灏濊瘯澶氶噸瑙ｇ爜浠ヨВ鍐?Windows 缂栫爜闂
+                try:
+                    stdout = result.stdout.decode('utf-8')
+                    stderr = result.stderr.decode('utf-8')
+                except UnicodeDecodeError:
+                    stdout = result.stdout.decode('gbk', errors='replace')
+                    stderr = result.stderr.decode('gbk', errors='replace')
+                
+                if result.returncode != 0:
+                    raise subprocess.CalledProcessError(result.returncode, result.args, output=stdout, stderr=stderr)
+                return stdout
+
+            try:
+                output = run_adb_devices(self.timeout)
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
+                # 灏濊瘯鑷剤锛氬鏋滃け璐ユ垨瓒呮椂锛屽皾璇曟洿褰诲簳鐨勬仮澶嶆湇鍔?                reason = "瓒呮椂" if isinstance(e, subprocess.TimeoutExpired) else f"閿欒 (鐘舵€佺爜 {e.returncode})"
+                print(f"ADB devices 灏濊瘯澶辫触 ({reason})锛屾鍦ㄥ皾璇曞己鍒舵仮澶嶆湇鍔?..")
+                
+                try:
+                    # First recovery attempt: restart the ADB server.
+                    subprocess.run([ADB_PATH, "kill-server"], creationflags=creationflags, timeout=10)
+                    subprocess.run([ADB_PATH, "start-server"], creationflags=creationflags, timeout=10)
+                    time.sleep(1.0)
+                    output = run_adb_devices(max(self.timeout, 8))
+                except Exception:
+                    # 绗簩娆″皾璇曪細Windows 绾у己鍒惰繘绋嬫竻鐞?(閽堝 adb.exe 褰诲簳鎸傛鐨勬儏鍐?
+                    if sys.platform == "win32":
+                        subprocess.run(["taskkill", "/F", "/IM", "adb.exe", "/T"], creationflags=creationflags, capture_output=True)
+                    
+                    time.sleep(1.5)
+                    subprocess.run([ADB_PATH, "start-server"], creationflags=creationflags, timeout=15)
+                    time.sleep(1.0)
+                    output = run_adb_devices(max(self.timeout, 10))
+
+            lines = output.strip().split('\n')[1:]
+            online_ids = []
+            for line in lines:
+                fields = line.split()
+                if len(fields) >= 2 and fields[1] == "device":
+                    online_ids.append(fields[0])
+            
+            for dev_id in online_ids:
+                is_wifi = ":" in dev_id or re.match(r'\d+\.\d+\.\d+\.\d+', dev_id)
+                clean_id = dev_id.split(':')[0] if is_wifi else dev_id
+                name = DEVICE_MAP.get(dev_id) or DEVICE_MAP.get(clean_id) or IP_NAME_CACHE.get(clean_id) or IP_NAME_CACHE.get(dev_id)
+                
+                if not name:
+                    name = f"Unknown phone ({clean_id})"
+                    if name not in grouped_devices:
+                        grouped_devices[name] = {"usb": None, "wifi": None, "status": "offline"}
+
+                entry = grouped_devices[name]
+                entry["status"] = "online"
+                if is_wifi:
+                    entry["wifi"] = dev_id
+                else:
+                    entry["usb"] = dev_id
+
+            self.finished.emit(grouped_devices)
+        except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as e:
+            # 鍗充娇閮ㄥ垎鎶ラ敊锛屼篃閫氳繃 finished 淇″彿浼犻€掑綋鍓嶇殑 grouped_devices 鐘舵€侊紙鑷冲皯鏄垵濮嬪寲鐨勭绾跨姸鎬侊級
+            reason = "瓒呮椂" if isinstance(e, subprocess.TimeoutExpired) else f"閿欒 (鐘舵€佺爜 {e.returncode})"
+            print(f"设备扫描异常终止（{reason}），返回基础设备列表")
+            self.finished.emit(grouped_devices)
+        except Exception as e:
+            # Preserve the best device list available, then report the scan error.
+            if 'grouped_devices' in locals():
+                self.finished.emit(grouped_devices)
+            self.error.emit(f"Unexpected device scan error: {e}")
+
+class CallMonitorWorker(QThread):
+    calls_found = pyqtSignal(dict)
+    def __init__(self, devices):
+        super().__init__()
+        self.devices = devices
+    @staticmethod
+    def detect_call(device_id):
+        flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+        def adb(*args, timeout=3):
+            result = subprocess.run([ADB_PATH, "-s", device_id, "shell", *args], capture_output=True, timeout=timeout, creationflags=flags)
+            return (result.stdout + result.stderr).decode("utf-8", errors="replace")
+        try:
+            if re.search(r"mCallState\s*=\s*[12]", adb("dumpsys", "telephony.registry")):
+                return "cellular"
+        except Exception:
+            pass
+        try:
+            windows = adb("dumpsys", "window", "windows") + "\n" + adb("dumpsys", "window", "displays")
+            focus = re.search(r"(?:mCurrentFocus|mFocusedApp|topResumedActivity|mFocusedWindow).*com\.tencent\.mm[^\n]*", windows, re.I)
+            if focus and re.search(r"VideoActivity|VoipActivity|voip.*incoming|incoming.*voip", focus.group(0), re.I):
+                call_kind = "wechat_video" if re.search(r"video", focus.group(0), re.I) else "wechat_voice"
+                # The active call page exposes a duration or hang-up control in WeChat's UI tree.
+                try:
+                    adb("uiautomator", "dump", "/sdcard/codex_call_state.xml", timeout=8)
+                    hierarchy = adb("cat", "/sdcard/codex_call_state.xml", timeout=4)
+                    import xml.etree.ElementTree as ET
+                    root = ET.fromstring(hierarchy)
+                    for node in root.iter("node"):
+                        label = " ".join((node.attrib.get("text", ""), node.attrib.get("content-desc", "")))
+                        is_hangup_control = re.search(r"\u6302\u65ad|hang.?up", label, re.I)
+                        is_call_timer = (node.attrib.get("package") == "com.tencent.mm"
+                                         and re.search(r"\b\d{2}:\d{2}\b", label))
+                        if is_hangup_control or is_call_timer:
+                            return call_kind + "_active"
+                except Exception:
+                    pass
+                # MIUI/WeChat draws the call controls as icon-only views, so its accessibility tree may be empty.
+                # The connected screen has one red button centered at the bottom; incoming has red-left/green-right.
+                try:
+                    shot = subprocess.run([ADB_PATH, "-s", device_id, "exec-out", "screencap", "-p"],
+                                          capture_output=True, timeout=8, creationflags=flags)
+                    image = QImage()
+                    if shot.returncode == 0 and image.loadFromData(shot.stdout):
+                        w, h = image.width(), image.height()
+                        def color_share(cx, cy, kind):
+                            matched = total = 0
+                            for dy in range(-10, 11, 2):
+                                for dx in range(-10, 11, 2):
+                                    color = image.pixelColor(int(w*cx)+dx, int(h*cy)+dy)
+                                    red, green, blue = color.red(), color.green(), color.blue()
+                                    if kind == "red":
+                                        matched += red > 145 and red > green*1.35 and red > blue*1.25
+                                    else:
+                                        matched += green > 105 and green > red*1.25 and green > blue*1.05
+                                    total += 1
+                            return matched / total
+                        center_red = color_share(0.50, 0.83, "red")
+                        left_red = color_share(0.23, 0.83, "red")
+                        right_green = color_share(0.80, 0.83, "green")
+                        if center_red > 0.45:
+                            return call_kind + "_active"
+                        if left_red > 0.35 and right_green > 0.35:
+                            return call_kind
+                except Exception:
+                    pass
+                return call_kind
+        except Exception:
+            pass
+        try:
+            output = adb("dumpsys", "notification", timeout=7)
+            for block in re.split(r"(?=NotificationRecord\{|\* NotificationRecord)", output):
+                if "com.tencent.mm" in block and re.search(r"callStyle|category=call|voip.*incoming|incoming.*voip", block, re.I):
+                    return "wechat_video" if re.search(r"video", block, re.I) else "wechat_voice"
+        except Exception:
+            pass
+        return ""
+    def run(self):
+        self.calls_found.emit({n: self.detect_call(d) for n, d in self.devices.items()})
+
+
+class DeviceMetricsWorker(QThread):
+    metrics_found = pyqtSignal(dict)
+
+    def __init__(self, devices):
+        super().__init__()
+        self.devices = devices
+
+    @staticmethod
+    def read_metrics(device_id):
+        flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+        def adb(*args, timeout=5):
+            result = subprocess.run([ADB_PATH, "-s", device_id, "shell", *args],
+                                    capture_output=True, timeout=timeout, creationflags=flags)
+            if result.returncode != 0:
+                return ""
+            return (result.stdout + result.stderr).decode("utf-8", errors="replace")
+        metrics = {"battery": None, "temperature": None}
+        try:
+            output = adb("dumpsys", "battery")
+            level = re.search(r"(?m)^\s*level:\s*(\d+)", output)
+            temp = re.search(r"(?m)^\s*temperature:\s*(-?\d+)", output, re.I)
+            if level:
+                metrics["battery"] = max(0, min(100, int(level.group(1))))
+            if temp:
+                raw = int(next(v for v in temp.groups() if v is not None))
+                metrics["temperature"] = round(raw / 10 if abs(raw) >= 100 else raw, 1)
+        except Exception:
+            pass
+        return metrics
+
+    def run(self):
+        result = {}
+        for name, device_id in self.devices.items():
+            result[name] = self.read_metrics(device_id)
+        self.metrics_found.emit(result)
+
+
+class NotificationWorker(QThread):
+    notifications_found = pyqtSignal(dict)
+    SMS_PACKAGE_FALLBACKS = {
+        'com.android.mms', 'com.android.messaging', 'com.google.android.apps.messaging'
+    }
+    _sms_packages_by_device = {}
+
+    def __init__(self, devices):
+        super().__init__()
+        self.devices = devices
+
+    @classmethod
+    def read_notifications(cls, device_id):
+        flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+        try:
+            result = subprocess.run([ADB_PATH, "-s", device_id, "shell", "dumpsys", "notification", "--noredact"],
+                                    capture_output=True, timeout=12, creationflags=flags)
+            if result.returncode != 0:
+                return []
+            raw = result.stdout + result.stderr
+            try:
+                output = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                # Windows ADB may emit the local OEM code page even for UTF-8 Android text.
+                output = raw.decode("mbcs", errors="replace")
+        except Exception:
+            return []
+
+        sms_packages = cls._sms_packages_by_device.get(device_id)
+        if sms_packages is None:
+            sms_packages = set(cls.SMS_PACKAGE_FALLBACKS)
+            try:
+                role = subprocess.run(
+                    [ADB_PATH, '-s', device_id, 'shell', 'cmd', 'role', 'get-role-holders', 'android.app.role.SMS'],
+                    capture_output=True, timeout=5, creationflags=flags,
+                )
+                holder = (role.stdout + role.stderr).decode('utf-8', errors='replace').strip().splitlines()
+                if role.returncode == 0:
+                    sms_packages.update(line.strip() for line in holder if re.fullmatch(r'[A-Za-z0-9_.]+', line.strip()))
+            except Exception:
+                pass
+            cls._sms_packages_by_device[device_id] = sms_packages
+
+        notifications = []
+        blocks = re.split(r"(?=NotificationRecord[({])", output)
+        for block in blocks:
+            package = re.search(r"(?:pkg=|package=|opPkg=)([A-Za-z0-9_.]+)", block)
+            if not package:
+                continue
+            package_name = package.group(1)
+            extras = block.split("extras={", 1)[1].split("publicNotification=", 1)[0] if "extras={" in block else block
+            title = re.search(r"android\.title=String \((.*)\)", extras)
+            text = re.search(r"android\.(?:text|bigText)=String \((.*)\)", extras)
+            if not title:
+                title = re.search(r"(?m)^\s*title=([^\r\n]+)", block)
+            if not text:
+                text = re.search(r"(?m)^\s*text=([^\r\n]+)", block)
+            when = re.search(r"\bwhen=([^\s,)]+)", block)
+            if not when:
+                when = re.search(r"(?m)^\s*postTime=([^\r\n]+)", block)
+            if not when:
+                when = re.search(r"(?m)^\s*mCreationTimeMs=(\d+)", block)
+            sound = re.search(r"(?m)^\s*mSound=\s*(\S+)", block)
+            if not sound:
+                sound = re.search(r"effectiveNotificationChannel=[\s\S]*?mSound=([^,\s}]+)", block)
+            has_sound = bool(sound and sound.group(1).lower() not in ('null', 'none'))
+            if not has_sound:
+                defaults = re.search(r"\bdefaults=0x([0-9a-f]+)", block, re.I)
+                has_sound = bool(defaults and (int(defaults.group(1), 16) & 0x1))
+            if not has_sound:
+                continue
+            kind = 'wechat' if package_name == 'com.tencent.mm' else 'sms' if package_name in sms_packages else 'other'
+            def clean(match):
+                if not match:
+                    return ""
+                value = match.group(1).strip().strip('"')
+                return "" if value in ("null", "None", "<null>") else value[:500]
+            title_text = clean(title)
+            body_text = clean(text)
+            # dumpsys also exposes contentless persistent service records that
+            # may be folded under Android's "More notifications" section.
+            if not title_text and not body_text:
+                continue
+            notifications.append({
+                "key": hashlib.sha1((package_name + "|" + title_text + "|" + body_text + "|" + clean(when)).encode("utf-8")).hexdigest(),
+                "package": package_name,
+                "app": {'wechat': '微信', 'sms': '短信'}.get(kind, package_name),
+                "kind": kind,
+                "title": title_text, "text": body_text, "when": clean(when),
+                "has_sound": True,
+            })
+        return notifications
+
+    def run(self):
+        self.notifications_found.emit({name: self.read_notifications(device_id)
+                                       for name, device_id in self.devices.items()})
+
+
+from rabbit_ui import RabbitWindowMixin, DeviceCard, GLASS_STYLES, NIGHT_PALETTE, glass_surface
+
+class PhoneControlApp(RabbitWindowMixin, QWidget):
+    def __init__(self, start_scanning=True):
+        super().__init__()
+        self.last_error_time = 0 # 璁板綍鏈€鍚庝竴娆″脊绐楁姤閿欐椂闂达紝闃叉鍫嗗彔
+        self.scrcpy_processes = {}
+        self._active_call_device_ids = set()
+        self._notification_keys = {}
+        self._unread_notifications = {}
+        self._notification_history = {}
+        self._priority_notification_history = {}
+        self._seen_notification_devices = set()
+        self._notification_connected_at = {}
+        self.initUI()
+        self.notification_blink_timer = QTimer(self)
+        self.notification_blink_timer.setInterval(500)
+        self.notification_blink_timer.timeout.connect(self.toggle_notification_blink)
+        
+        # Render the configured devices before the first ADB scan completes.
+        initial_payload = {}
+        for name in set(DEVICE_MAP.values()):
+            initial_payload[name] = {"usb": None, "wifi": None, "status": "offline"}
+        self.handle_scan_results(initial_payload)
+        
+        # Start background device and call monitoring.
+        if start_scanning:
+            self.refresh_devices(silent=True)
+            self.call_monitor_timer = QTimer(self)
+            self.call_monitor_timer.setInterval(2500)
+            self.call_monitor_timer.timeout.connect(self.check_calls)
+            self.call_monitor_timer.start(1000)
+            self.notification_timer = QTimer(self)
+            self.notification_timer.setInterval(5000)
+            self.notification_timer.timeout.connect(self.check_notifications)
+            self.notification_timer.start(2000)
+            self.metrics_timer = QTimer(self)
+            self.metrics_timer.setInterval(30000)
+            self.metrics_timer.timeout.connect(self.check_device_metrics)
+            self.metrics_timer.start()
+            QTimer.singleShot(1000, self.check_device_metrics)
+        else:
+            self.timer.stop()
+
+    def activate_window(self):
+        # Restore minimized windows and ask Windows to foreground this instance.
+        self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
+        self.show()
+        if sys.platform == "win32":
+            try:
+                hwnd = int(self.winId())
+                user32 = ctypes.windll.user32
+                SW_RESTORE = 9
+                SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW = 0x0002, 0x0001, 0x0040
+                HWND_TOPMOST = ctypes.c_void_p(-1)
+                HWND_NOTOPMOST = ctypes.c_void_p(-2)
+                user32.ShowWindow(hwnd, SW_RESTORE)
+                user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
+                user32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
+                                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
+                user32.BringWindowToTop(hwnd)
+                user32.SetForegroundWindow(hwnd)
+            except Exception:
+                pass
+        self.raise_()
+        self.activateWindow()
+        QTimer.singleShot(100, self.raise_)
+        QTimer.singleShot(100, self.activateWindow)
+
+    def refresh_devices(self, silent=False):
+        # Start the asynchronous ADB device scan.
+        if hasattr(self, 'scan_worker') and self.scan_worker.isRunning():
+            return
+        
+        current_timeout = max(10, ADB_TIMEOUT)
+        
+        if not silent:
+            self.btn_refresh.set_scanning(True)
+            
+        self.scan_worker = ADBWorker(timeout=current_timeout)
+        self.scan_worker.finished.connect(self.handle_scan_results)
+        self.scan_worker.error.connect(lambda msg: self._handle_error(msg, silent))
+        if not silent:
+            self.scan_worker.finished.connect(lambda: self.btn_refresh.set_scanning(False))
+        self.scan_worker.start()
+
+    def _handle_error(self, err_msg, silent=False):
+        # 浠呭湪闈為潤榛樻ā寮忎笅鎵撳嵃鎿嶄綔澶辫触锛屽噺灏戞帶鍒跺彴鍣煶
+        if not silent:
+            print(f"鎿嶄綔澶辫触: {err_msg}")
+            # 闃叉 2 绉掑唴閲嶅寮瑰嚭鐩稿悓鐨勯樆濉炲紡绐楀彛
+            curr_time = time.time()
+            if curr_time - self.last_error_time < 2:
+                return
+            self.last_error_time = curr_time
+            QMessageBox.warning(self, "鎸囦护鎵ц寮傚父", f"鎵ц涓亣鍒伴敊璇?\n{err_msg}")
+        # else: 鍙互璁板綍鍒版棩蹇楁枃浠讹紝濡傛灉闇€瑕佺殑璇?
+    def handle_scan_results(self, grouped_devices):
+        # Update device cards from the latest scan results.
+        # 1. 鑾峰彇褰撳墠 UI 涓殑鍗＄墖
+        existing_widgets = {}
+        for i in range(self.device_list_layout.count()):
+            w = self.device_list_layout.itemAt(i).widget()
+            if isinstance(w, DeviceCard):
+                existing_widgets[w.name] = w
+
+        # 2. 鍑嗗鏂版暟鎹垪琛?(杩囨护閲嶅/鏃犳晥椤?
+        new_names = sorted(grouped_devices.keys(), key=lambda k: (grouped_devices[k]["status"] != "online", k.casefold()))
+        visible_names = []
+        for name in new_names:
+            data = grouped_devices[name]
+            if data["status"] == "offline" and (name.startswith("未知手机") or not any(v for v in DEVICE_MAP.values() if v == name)):
+                continue
+            visible_names.append(name)
+
+        # 3. 鍒犻櫎宸叉秷澶辩殑璁惧
+        for name, widget in list(existing_widgets.items()):
+            if name not in visible_names:
+                self.device_list_layout.removeWidget(widget)
+                widget.deleteLater()
+                del existing_widgets[name]
+
+        for idx, name in enumerate(visible_names):
+            data = grouped_devices[name]
+            if name in existing_widgets:
+                was_online = existing_widgets[name].data.get('status') == 'online'
+                is_online = data.get('status') == 'online'
+                if is_online and not was_online:
+                    self._seen_notification_devices.discard(name)
+                    self._notification_connected_at[name] = int(time.time() * 1000)
+                elif not is_online:
+                    self._notification_connected_at.pop(name, None)
+                existing_widgets[name].update_data(data)
+                # 纭繚椤哄簭姝ｇ‘ (濡傛灉鐢变簬鐘舵€佹敼鍙橀渶瑕佽皟鎹綅缃?
+                if self.device_list_layout.indexOf(existing_widgets[name]) != idx:
+                    self.device_list_layout.removeWidget(existing_widgets[name])
+                    self.device_list_layout.insertWidget(idx, existing_widgets[name])
+            else:
+                # 鏂板缓鍗＄墖
+                card = DeviceCard(name, data, self)
+                self.device_list_layout.insertWidget(idx, card)
+                if data.get('status') == 'online':
+                    self._notification_connected_at[name] = int(time.time() * 1000)
+
+        online = sum(grouped_devices[name]['status'] == 'online' for name in visible_names)
+        self.set_device_counts(len(visible_names), online)
+
+    def check_calls(self):
+        if hasattr(self, 'call_monitor_worker') and self.call_monitor_worker.isRunning():
+            return
+        devices = {}
+        for card in self.scroll_content.findChildren(DeviceCard):
+            if card.data.get('status') == 'online':
+                did = card.data.get('usb') or card.data.get('wifi')
+                if did:
+                    devices[card.name] = did
+        if not devices:
+            self.update_call_alerts({})
+            return
+        self.call_monitor_worker = CallMonitorWorker(devices)
+        self.call_monitor_worker.calls_found.connect(self.update_call_alerts)
+        self.call_monitor_worker.start()
+
+    def check_device_metrics(self):
+        if hasattr(self, 'metrics_worker') and self.metrics_worker.isRunning():
+            return
+        devices = {}
+        for card in self.scroll_content.findChildren(DeviceCard):
+            if card.data.get('status') == 'online':
+                device_id = card.data.get('usb') or card.data.get('wifi')
+                if device_id:
+                    devices[card.name] = device_id
+        if not devices:
+            return
+        self.metrics_worker = DeviceMetricsWorker(devices)
+        self.metrics_worker.metrics_found.connect(self.update_device_metrics)
+        self.metrics_worker.start()
+
+    def check_notifications(self):
+        if hasattr(self, 'notification_worker') and self.notification_worker.isRunning():
+            return
+        devices = {}
+        for card in self.scroll_content.findChildren(DeviceCard):
+            if card.data.get('status') == 'online':
+                device_id = card.data.get('usb') or card.data.get('wifi')
+                if device_id:
+                    devices[card.name] = device_id
+        if devices:
+            self.notification_worker = NotificationWorker(devices)
+            self.notification_worker.notifications_found.connect(self.update_notifications)
+            self.notification_worker.start()
+
+    def update_notifications(self, results):
+        cards = {card.name: card for card in self.scroll_content.findChildren(DeviceCard)}
+        new_notification_arrived = False
+        for device_name, notifications in results.items():
+            keys = {item['key'] for item in notifications}
+            previous = self._notification_keys.get(device_name, set())
+            unseen = keys - previous
+            first_snapshot = device_name not in self._seen_notification_devices
+            if first_snapshot:
+                connected_at = self._notification_connected_at.get(device_name, 0)
+                unseen = {
+                    item['key'] for item in notifications
+                    if item.get('when', '').isdigit() and int(item['when']) > connected_at
+                }
+                self._seen_notification_devices.add(device_name)
+            if unseen:
+                new_notification_arrived = True
+            existing = {item['key']: item for item in self._unread_notifications.get(device_name, [])}
+            for item in notifications:
+                item['device'] = device_name
+                if item['key'] in unseen:
+                    self._notification_history.setdefault(device_name, {})[item['key']] = item.copy()
+                    if item.get('kind') in ('wechat', 'sms'):
+                        self._priority_notification_history.setdefault(device_name, {})[item['key']] = item.copy()
+                if item['key'] in unseen:
+                    existing[item['key']] = item
+            self._unread_notifications[device_name] = list(existing.values())
+            self._notification_keys[device_name] = keys
+            card = cards.get(device_name)
+            if card:
+                card.set_notifications(self._unread_notifications[device_name], bool(unseen))
+        has_unread = any(self._unread_notifications.values())
+        if has_unread:
+            self.notification_blink_timer.start()
+        else:
+            self.notification_blink_timer.stop()
+        if new_notification_arrived:
+            self.activate_window()
+
+    def toggle_notification_blink(self):
+        self.notification_blink_on = not getattr(self, 'notification_blink_on', False)
+        for card in self.scroll_content.findChildren(DeviceCard):
+            card.set_notifications(self._unread_notifications.get(card.name, []), self.notification_blink_on)
+
+    def show_device_notifications(self, device_name):
+        notifications = self._unread_notifications.get(device_name, [])
+        if not notifications:
+            device_id = next((card.data.get('usb') or card.data.get('wifi')
+                              for card in self.scroll_content.findChildren(DeviceCard)
+                              if card.name == device_name and card.data.get('status') == 'online'), None)
+            if device_id:
+                notifications = NotificationWorker.read_notifications(device_id)
+                self.update_notifications({device_name: notifications})
+                notifications = self._unread_notifications.get(device_name, [])
+        shown_keys = {item['key'] for item in notifications}
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f'{device_name} · 通知')
+        dialog.resize(720, 520)
+        palette = NIGHT_PALETTE
+        scheme = self.glass_style
+        accent = GLASS_STYLES[scheme][1][0]
+        dialog.setStyleSheet(
+            f"QDialog {{ background: {palette['bg']}; color: {palette['text']}; }}"
+            f"QTabWidget::pane {{ background: {palette['bg']}; border: 1px solid {palette['border']}; "
+            'border-radius: 9px; top: -1px; }'
+            f"QTabBar::tab {{ background: {palette['card']}; color: #DCE6F3; border: 1px solid {palette['border']}; "
+            'padding: 9px 17px; min-width: 120px; border-top-left-radius: 7px; '
+            'border-top-right-radius: 7px; margin-right: 4px; font-size: 13px; }'
+            f"QTabBar::tab:selected {{ background: {glass_surface(scheme, accent)}; color: #FFFFFF; "
+            f"border-color: {accent}; font-weight: 700; }}"
+            f"QTabBar::tab:hover {{ background: {glass_surface(scheme, accent, 'hover')}; color: #FFFFFF; }}"
+            f"QPushButton {{ background: {palette['card']}; color: {palette['text']}; border: 1px solid {palette['border']}; "
+            'border-radius: 8px; padding: 7px 16px; }'
+            f"QPushButton:hover {{ background: {palette['track']}; border-color: {accent}; }}"
+        )
+        layout = QVBoxLayout(dialog)
+        tabs = QTabWidget()
+        lists = {}
+        history = list(self._notification_history.get(device_name, {}).values())
+        focused_by_key = dict(self._priority_notification_history.get(device_name, {}))
+        for item in notifications:
+            if item.get('kind') in ('wechat', 'sms'):
+                focused_by_key[item['key']] = item
+        focused_notifications = list(focused_by_key.values())
+        for category, label in (
+            ('unread', f'未读通知  ·  {len(notifications)}'),
+            ('wechat_sms', f'微信和短信  ·  {len(focused_notifications)}'),
+            ('history', f'历史通知  ·  {len(history)}'),
+        ):
+            listing = QListWidget()
+            listing.setSpacing(5)
+            listing.setAlternatingRowColors(False)
+            listing.setWordWrap(True)
+            listing.setStyleSheet(
+                f"QListWidget {{ background: {palette['bg']}; color: #E7EEF8; border: 1px solid {palette['border']}; "
+                'border-radius: 9px; padding: 7px; font-size: 13px; }'
+                f"QListWidget::item {{ background: {palette['card']}; border: 1px solid {palette['border']}; "
+                'border-radius: 7px; padding: 9px 10px; margin: 2px; }'
+                f"QListWidget::item:selected {{ background: {glass_surface(scheme, accent)}; border-color: {accent}; color: #FFFFFF; }}"
+            )
+            lists[category] = listing
+            tabs.addTab(listing, label)
+        categories = {
+            'unread': notifications,
+            'wechat_sms': focused_notifications,
+            'history': history,
+        }
+        for category, entries in categories.items():
+            for item in reversed(entries):
+                kind = item.get('kind', 'wechat' if item.get('package') == 'com.tencent.mm' else 'other')
+                is_wechat = kind == 'wechat'
+                is_sms = kind == 'sms'
+                source = item.get('app', item.get('package', '未知应用'))
+                title = item.get('title') or '（无标题）'
+                body = item.get('text') or '（无正文）'
+                time_label = item.get('when') or '时间未知'
+                if time_label.isdigit():
+                    try:
+                        time_label = datetime.fromtimestamp(int(time_label) / 1000).strftime('%Y-%m-%d %H:%M:%S')
+                    except (OverflowError, OSError, ValueError):
+                        time_label = '时间未知'
+                row = QListWidgetItem(f'{source}  ·  {title}\n发出时间：{time_label}\n{body}')
+                row.setData(Qt.ItemDataRole.UserRole, item)
+                row.setForeground(QColor('#FFE08A' if is_wechat else '#8BE4FF' if is_sms else '#DCE6F3'))
+                row.setBackground(QColor('#49351F' if is_wechat else '#17394A' if is_sms else palette['card']))
+                if is_wechat:
+                    font = row.font()
+                    font.setBold(True)
+                    row.setFont(font)
+                lists[category].addItem(row)
+            if not entries:
+                empty_text = {
+                    'unread': '暂无未读通知',
+                    'wechat_sms': '暂无微信或短信声音通知',
+                    'history': '设备连接 ADB 后收到的通知会显示在这里',
+                }[category]
+                empty = QListWidgetItem(empty_text)
+                empty.setFlags(Qt.ItemFlag.NoItemFlags)
+                empty.setForeground(QColor('#91A0B4'))
+                lists[category].addItem(empty)
+        layout.addWidget(tabs, 1)
+        clear_history_button = QPushButton('清除历史通知')
+        clear_history_button.setVisible(tabs.currentIndex() == 2)
+        clear_priority_button = QPushButton('清除微信和短信记录')
+        clear_priority_button.setVisible(tabs.currentIndex() == 1)
+        actions = QHBoxLayout()
+        actions.addStretch()
+        actions.addWidget(clear_priority_button)
+        actions.addWidget(clear_history_button)
+        layout.addLayout(actions)
+        details = QPlainTextEdit()
+        details.setReadOnly(True)
+        details.setPlaceholderText('选择一条通知查看完整内容')
+        details.setMinimumHeight(130)
+        details.setStyleSheet(
+            f"QPlainTextEdit {{ background: {palette['bg']}; color: #F3F6FB; border: 1px solid {palette['border']}; "
+            f"border-radius: 8px; padding: 9px; selection-background-color: {accent}; "
+            'selection-color: #FFFFFF; font-size: 13px; }'
+        )
+        layout.addWidget(details)
+
+        def selection_changed(category, row):
+            item = row.data(Qt.ItemDataRole.UserRole) if row else None
+            if item:
+                source = '微信' if item.get('package') == 'com.tencent.mm' else item.get('app', item.get('package', '未知应用'))
+                when = item.get('when') or ''
+                if when.isdigit():
+                    try:
+                        when = datetime.fromtimestamp(int(when) / 1000).strftime('%Y-%m-%d %H:%M:%S')
+                    except (OverflowError, OSError, ValueError):
+                        pass
+                details.setPlainText(
+                    f"来源应用：{source}（{item.get('package', '')}）\n"
+                    f"通知时间：{when or '系统未提供'}\n"
+                    f"通知标题：{item.get('title') or '（无标题）'}\n\n"
+                    f"通知内容：\n{item.get('text') or '（无正文）'}")
+            else:
+                details.clear()
+        for category, listing in lists.items():
+            listing.currentItemChanged.connect(lambda current, _previous, c=category: selection_changed(c, current))
+        if categories['unread']:
+            lists['unread'].setCurrentRow(0)
+        tab_categories = ('unread', 'wechat_sms', 'history')
+        tabs.currentChanged.connect(
+            lambda index: selection_changed(tab_categories[index], lists[tab_categories[index]].currentItem())
+        )
+        tabs.currentChanged.connect(lambda index: clear_history_button.setVisible(index == 2))
+        tabs.currentChanged.connect(lambda index: clear_priority_button.setVisible(index == 1))
+
+        def clear_priority_history():
+            self._priority_notification_history[device_name] = {}
+            lists['wechat_sms'].clear()
+            empty = QListWidgetItem('微信和短信历史记录已清除')
+            empty.setFlags(Qt.ItemFlag.NoItemFlags)
+            empty.setForeground(QColor('#91A0B4'))
+            lists['wechat_sms'].addItem(empty)
+            tabs.setTabText(1, '微信和短信  ·  0')
+            details.clear()
+
+        clear_priority_button.clicked.connect(clear_priority_history)
+
+        def clear_history():
+            self._notification_history[device_name] = {}
+            lists['history'].clear()
+            empty = QListWidgetItem('历史通知已清除')
+            empty.setFlags(Qt.ItemFlag.NoItemFlags)
+            empty.setForeground(QColor('#91A0B4'))
+            lists['history'].addItem(empty)
+            tabs.setTabText(2, '历史通知  ·  0')
+            details.clear()
+
+        clear_history_button.clicked.connect(clear_history)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        dialog.exec()
+        self._unread_notifications[device_name] = [
+            item for item in self._unread_notifications.get(device_name, [])
+            if item['key'] not in shown_keys
+        ]
+        card = next((card for card in self.scroll_content.findChildren(DeviceCard) if card.name == device_name), None)
+        if card:
+            card.set_notifications(self._unread_notifications[device_name])
+        if not any(self._unread_notifications.values()):
+            self.notification_blink_timer.stop()
+
+    def update_device_metrics(self, metrics):
+        cards = {card.name: card for card in self.scroll_content.findChildren(DeviceCard)}
+        for name, values in metrics.items():
+            if name in cards:
+                cards[name].set_device_metrics(values)
+
+    def update_call_alerts(self, calls):
+        active_device_ids = set()
+        for card in self.scroll_content.findChildren(DeviceCard):
+            alert = calls.get(card.name, '')
+            if card.call_alert != alert:
+                card.set_call_alert(alert)
+            if alert and card.data.get('status') == 'online':
+                device_id = card.data.get('usb') or card.data.get('wifi')
+                if device_id:
+                    active_device_ids.add(device_id)
+
+        new_call_devices = active_device_ids - self._active_call_device_ids
+        self._active_call_device_ids = active_device_ids
+        if active_device_ids:
+            self.call_blink_timer.start()
+        else:
+            self.call_blink_timer.stop()
+        if new_call_devices:
+            self.activate_window()
+            QTimer.singleShot(250, lambda ids=tuple(new_call_devices): self.activate_projection_windows(ids))
+
+    def activate_projection_windows(self, device_ids):
+        if sys.platform != "win32":
+            return
+        user32 = ctypes.windll.user32
+        SW_RESTORE = 9
+        HWND_TOPMOST, HWND_NOTOPMOST = ctypes.c_void_p(-1), ctypes.c_void_p(-2)
+        SWP_NOSIZE, SWP_NOMOVE, SWP_SHOWWINDOW = 0x0001, 0x0002, 0x0040
+        callback_type = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+        user32.EnumWindows.argtypes = [callback_type, ctypes.c_void_p]
+        user32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+        user32.IsWindowVisible.argtypes = [ctypes.c_void_p]
+        user32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        user32.SetWindowPos.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                                        ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+        user32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+        user32.GetWindowTextLengthW.argtypes = [ctypes.c_void_p]
+        user32.GetWindowTextW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+        for device_id in device_ids:
+            process = self.scrcpy_processes.get(device_id)
+            target_pid = process.pid if process and process.poll() is None else None
+            target_model = ''
+            if target_pid is None:
+                # A scrcpy window may have been left open across an app restart; its default title is the phone model.
+                try:
+                    flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+                    model = subprocess.run([ADB_PATH, "-s", device_id, "shell", "getprop", "ro.product.model"],
+                                           capture_output=True, timeout=2, creationflags=flags)
+                    target_model = model.stdout.decode("utf-8", errors="replace").strip().casefold()
+                except Exception:
+                    continue
+            windows = []
+            def collect_window(hwnd, _lparam):
+                if not user32.IsWindowVisible(hwnd):
+                    return True
+                if target_pid is not None:
+                    process_id = ctypes.c_ulong()
+                    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(process_id))
+                    if process_id.value == target_pid:
+                        windows.append(hwnd)
+                elif target_model:
+                    length = user32.GetWindowTextLengthW(hwnd)
+                    title = ctypes.create_unicode_buffer(length + 1)
+                    user32.GetWindowTextW(hwnd, title, length + 1)
+                    if title.value.strip().casefold() == target_model:
+                        windows.append(hwnd)
+                return True
+            callback = callback_type(collect_window)
+            user32.EnumWindows(callback, None)
+            for hwnd in windows:
+                user32.ShowWindow(hwnd, SW_RESTORE)
+                user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
+                user32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
+                                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
+                user32.SetForegroundWindow(hwnd)
+
+    def handle_call(self, device_id, action, card):
+        call_type = card.call_alert
+        def tap_wechat_control(did):
+            flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+            path = "/sdcard/codex_call_window.xml"
+            size = subprocess.run([ADB_PATH, "-s", did, "shell", "wm", "size"],
+                                  capture_output=True, timeout=5, creationflags=flags)
+            dimensions = re.findall(rb"(\d+)x(\d+)", size.stdout)
+            if not dimensions:
+                raise RuntimeError("Cannot determine phone screen size")
+            width, height = map(int, dimensions[-1])
+            if width >= height:
+                raise RuntimeError("WeChat call controls currently require portrait screen")
+
+            def read_ui():
+                dump = subprocess.run([ADB_PATH, "-s", did, "shell", "uiautomator", "dump", path],
+                                      capture_output=True, timeout=12, creationflags=flags)
+                if dump.returncode != 0:
+                    return None
+                result = subprocess.run([ADB_PATH, "-s", did, "shell", "cat", path],
+                                        capture_output=True, timeout=5, creationflags=flags)
+                try:
+                    import xml.etree.ElementTree as ET
+                    return ET.fromstring(result.stdout.decode("utf-8", errors="replace"))
+                except Exception:
+                    return None
+
+            def tap(x, y):
+                return subprocess.run([ADB_PATH, "-s", did, "shell", "input", "tap", str(x), str(y)],
+                                      capture_output=True, timeout=5, creationflags=flags)
+
+            # The first WeChat call UI on this MIUI phone is a floating invite banner.
+            # Open it before trying to operate the full incoming-call screen.
+            initial = read_ui()
+            banner_bounds = None
+            if initial is not None:
+                for node in initial.iter("node"):
+                    label = " ".join((node.attrib.get("text", ""), node.attrib.get("content-desc", "")))
+                    if re.search(r"\u9080\u8bf7.*(?:\u8bed\u97f3|\u89c6\u9891).*\u901a\u8bdd|invitation.*(?:voice|video).*call", label, re.I):
+                        banner_bounds = re.search(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.attrib.get("bounds", ""))
+                        if banner_bounds:
+                            break
+            if banner_bounds:
+                x1, y1, x2, y2 = map(int, banner_bounds.groups())
+                opened = tap((x1+x2)//2, (y1+y2)//2)
+            else:
+                # MIUI's incoming-call floating card occupies the upper center of the home screen.
+                opened = tap(int(width * 0.50), int(height * 0.14))
+            if opened.returncode != 0:
+                raise RuntimeError("Could not open WeChat incoming-call banner")
+            time.sleep(0.9)
+
+            root = read_ui()
+            patterns = (r"\u63a5\u542c|\u63a5\u53d7|\u63a5\u901a|answer|accept" if action == "answer"
+                        else r"\u62d2\u7edd|\u62d2\u63a5|\u6302\u65ad|decline|reject|hang.?up")
+            if root is not None:
+                for node in root.iter("node"):
+                    label = " ".join((node.attrib.get("text", ""), node.attrib.get("content-desc", "")))
+                    if not re.search(patterns, label, re.I):
+                        continue
+                    bounds = re.search(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.attrib.get("bounds", ""))
+                    if bounds:
+                        x1, y1, x2, y2 = map(int, bounds.groups())
+                        result = tap((x1+x2)//2, (y1+y2)//2)
+                        if result.returncode == 0:
+                            return "accessibility control"
+
+            # Icon-only incoming screen: red decline left, green answer right, near bottom.
+            x = int(width * (0.80 if action == "answer" else 0.23))
+            y = int(height * 0.83)
+            result = tap(x, y)
+            if result.returncode != 0:
+                raise RuntimeError(result.stderr.decode("utf-8", errors="replace") or "WeChat call-screen tap failed")
+            return "incoming-call screen"
+        def send_phone_key(did):
+            flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+            keycode = "KEYCODE_HEADSETHOOK" if action == "answer" else "KEYCODE_ENDCALL"
+            result = subprocess.run([ADB_PATH, "-s", did, "shell", "input", "keyevent", keycode],
+                                    capture_output=True, timeout=5, creationflags=flags)
+            if result.returncode != 0:
+                raise RuntimeError(result.stderr.decode("utf-8", errors="replace") or "ADB call action failed")
+            return True
+
+        def tap_wechat_hangup(did):
+            flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+            size = subprocess.run([ADB_PATH, "-s", did, "shell", "wm", "size"],
+                                  capture_output=True, timeout=5, creationflags=flags)
+            dimensions = re.findall(rb"(\d+)x(\d+)", size.stdout)
+            if not dimensions:
+                raise RuntimeError("Cannot determine phone screen size")
+            width, height = map(int, dimensions[-1])
+            result = subprocess.run([ADB_PATH, "-s", did, "shell", "input", "tap",
+                                     str(width // 2), str(int(height * 0.83))],
+                                    capture_output=True, timeout=5, creationflags=flags)
+            if result.returncode != 0:
+                raise RuntimeError(result.stderr.decode("utf-8", errors="replace") or "WeChat hang-up tap failed")
+            return True
+
+        if call_type in ("wechat_video_active", "wechat_voice_active"):
+            operation = tap_wechat_hangup
+        elif call_type.startswith("wechat_"):
+            operation = tap_wechat_control
+        else:
+            operation = send_phone_key
+        def done(_result=None):
+            card.set_call_action_pending(False)
+        worker = CommandWorker(operation, device_id)
+        worker.finished.connect(done)
+        worker.error.connect(lambda err: (card.set_call_action_pending(False), print(f"Call action failed: {err}")))
+        if not hasattr(self, "bg_workers"):
+            self.bg_workers = []
+        self.bg_workers.append(worker)
+        worker.finished.connect(lambda: self.bg_workers.remove(worker) if worker in self.bg_workers else None)
+        worker.error.connect(lambda _err: self.bg_workers.remove(worker) if worker in self.bg_workers else None)
+        worker.start()
+
+    def open_device(self, device_id):
+        existing = self.scrcpy_processes.get(device_id)
+        if existing and existing.poll() is None:
+            self.activate_projection_windows((device_id,))
+            return
+        creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+        self.scrcpy_processes[device_id] = subprocess.Popen(
+            [SCRCPY_PATH, "-S", "-s", device_id], creationflags=creationflags)
+
+    def clean_background(self, device_id, callback=None):
+        def logic(did):
+            creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+            subprocess.run([ADB_PATH, "-s", did, "shell", "input", "keyevent", "187"],
+                           creationflags=creationflags, timeout=5, check=True)
+
+            # Recent-apps animations vary by device. Prefer the live bounds of
+            # the clear-all control from Android's accessibility tree.
+            clear_bounds = None
+            time.sleep(0.25)
+            for attempt in range(2):
+                try:
+                    xml = subprocess.check_output(
+                        [ADB_PATH, "-s", did, "shell", "sh", "-c",
+                         "uiautomator dump /sdcard/window.xml >/dev/null 2>&1; cat /sdcard/window.xml"],
+                        creationflags=creationflags, timeout=4, encoding="utf-8", errors="replace")
+                    root = ET.fromstring(xml)
+                    for node in root.iter("node"):
+                        labels = " ".join(node.attrib.get(key, "") for key in ("text", "content-desc", "resource-id")).lower()
+                        compact = re.sub(r"[^a-z0-9\u4e00-\u9fff]", "", labels)
+                        if any(term in compact for term in (
+                            "clearall", "closeall", "dismissall", "\u6e05\u9664\u5168\u90e8", "\u5168\u90e8\u6e05\u9664", "\u5173\u95ed\u5168\u90e8", "\u5168\u90e8\u5173\u95ed", "\u6e05\u7406\u5168\u90e8", "\u5168\u90e8\u6e05\u7406")):
+                            bounds = re.search(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.attrib.get("bounds", ""))
+                            if bounds:
+                                x1, y1, x2, y2 = map(int, bounds.groups())
+                                clear_bounds = ((x1 + x2) // 2, (y1 + y2) // 2)
+                                break
+                    if clear_bounds:
+                        break
+                except (subprocess.SubprocessError, ET.ParseError, OSError):
+                    continue
+                if not clear_bounds and attempt == 0:
+                    time.sleep(0.2)
+
+            # Coordinate fallback for launchers that expose no clear-all label.
+            if clear_bounds:
+                target_x, target_y = clear_bounds
+            else:
+                try:
+                    out = subprocess.check_output([ADB_PATH, "-s", did, "shell", "wm", "size"],
+                                                 creationflags=creationflags, timeout=5, encoding="utf-8")
+                    matches = re.findall(r"(\d+)x(\d+)", out)
+                    w, h = map(int, matches[-1]) if matches else (1080, 2400)
+                except Exception:
+                    w, h = 1080, 2400
+                target_x, target_y = int(w * 0.5), int(h * 0.87)
+            subprocess.run([ADB_PATH, "-s", did, "shell", "input", "tap", str(target_x), str(target_y)],
+                           creationflags=creationflags, timeout=5, check=True)
+            return True
+
+        def on_done(res=None):
+            if callback:
+                callback()
+
+        worker = CommandWorker(logic, device_id)
+        worker.finished.connect(on_done)
+        worker.error.connect(lambda err: (self._handle_error(err), on_done()))
+        worker.start()
+        if not hasattr(self, 'bg_workers'):
+            self.bg_workers = []
+        self.bg_workers.append(worker)
+        worker.finished.connect(lambda: self.bg_workers.remove(worker) if worker in self.bg_workers else None)
+
+    def _run_adb_async(self, func, *args, success_callback=None):
+        # Run ADB operations in a background worker.
+        worker = CommandWorker(func, *args)
+        if success_callback:
+            worker.finished.connect(success_callback)
+        worker.error.connect(self._handle_error)
+        worker.start()
+        # 淇濇寔寮曠敤闃叉琚?GC
+        if not hasattr(self, 'bg_workers'): self.bg_workers = []
+        self.bg_workers.append(worker)
+        worker.finished.connect(lambda: self.bg_workers.remove(worker) if worker in self.bg_workers else None)
+
+    def connect_wifi(self, device_id):
+        def logic(did):
+            creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+            ip_output = subprocess.check_output([ADB_PATH, "-s", did, "shell", "ip", "addr", "show"], encoding='utf-8', creationflags=creationflags, timeout=5)
+            finds = re.findall(r'inet\s+(\d+\.\d+\.\d+\.\d+)', ip_output)
+            device_ip = None
+            # 浼樺厛瀵绘壘 192.168. 寮€澶寸殑灞€鍩熺綉 IP
+            for ip in finds:
+                if ip.startswith("192.168."):
+                    device_ip = ip
+                    break
+            # 濡傛灉娌℃壘鍒?192.168锛屽垯鍙栫涓€涓潪 127.0.0.1 鐨?IP
+            if not device_ip:
+                device_ip = next((ip for ip in finds if not ip.startswith("127.")), None)
+            
+            if not device_ip: raise Exception("鏃犳硶鑾峰彇璁惧 IP 鍦板潃")
+            
+            subprocess.run([ADB_PATH, "-s", did, "tcpip", "5555"], creationflags=creationflags, timeout=5)
+            subprocess.run([ADB_PATH, "connect", f"{device_ip}:5555"], creationflags=creationflags, timeout=5)
+            return device_ip
+
+        def on_success(ip):
+            name = DEVICE_MAP.get(device_id)
+            if name:
+                IP_NAME_CACHE[ip] = name
+                IP_NAME_CACHE[f"{ip}:5555"] = name
+            self.refresh_devices()
+
+        self._run_adb_async(logic, device_id, success_callback=on_success)
+
+    def disconnect_wifi(self, ip_port):
+        def logic(p):
+            creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+            subprocess.run([ADB_PATH, "disconnect", p], creationflags=creationflags, timeout=5)
+        
+        self._run_adb_async(logic, ip_port, success_callback=self.refresh_devices)
+
+    def kill_server(self):
+        def logic():
+            creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+            # 寮哄埗娓呯悊锛氬厛灏濊瘯鏍囧噯 kill锛屽啀灏濊瘯寮哄埗 taskkill
+            subprocess.run([ADB_PATH, "kill-server"], creationflags=creationflags, timeout=10, capture_output=True)
+            if sys.platform == "win32":
+                subprocess.run(["taskkill", "/F", "/IM", "adb.exe", "/T"], creationflags=creationflags, capture_output=True)
+            
+            time.sleep(1.0)
+            subprocess.run([ADB_PATH, "start-server"], creationflags=creationflags, timeout=15, capture_output=True)
+            time.sleep(1.5)
+        
+        self.timer.stop()
+        self.btn_kill.setEnabled(False)
+        self._run_adb_async(logic, success_callback=lambda: (self.refresh_devices(), self.timer.start(3000), self.btn_kill.setEnabled(True)))
+
+    def closeEvent(self, event):
+        if getattr(self, '_allow_quit', False):
+            self._stop_background_work()
+            event.accept()
+            return
+        event.ignore()
+        self.hide()
+        if hasattr(self, 'tray_icon'):
+            self.tray_icon.showMessage('兔司令', '程序已缩小到系统托盘。', QSystemTrayIcon.MessageIcon.Information, 1800)
+
+    def _stop_background_work(self):
+        self.timer.stop()
+        for timer_name in ('call_monitor_timer', 'call_blink_timer', 'metrics_timer', 'notification_timer', 'notification_blink_timer'):
+            timer = getattr(self, timer_name, None)
+            if timer:
+                timer.stop()
+        for worker in getattr(self, 'bg_workers', []):
+            if worker.isRunning():
+                worker.terminate()
+                worker.wait()
+
+    def quit_application(self):
+        self._allow_quit = True
+        if hasattr(self, 'tray_icon'):
+            self.tray_icon.hide()
+        self.close()
+        QApplication.quit()
+
+    def show_from_tray(self, reason=None):
+        self.activate_window()
+
+if __name__ == "__main__":
+    try:
+        validate_bundled_tools()
+    except FileNotFoundError as exc:
+        app = QApplication(sys.argv)
+        QMessageBox.critical(None, "缺少 scrcpy/ADB 文件", str(exc))
+        sys.exit(1)
+    # Windows 浠诲姟鏍忓浘鏍囦慨澶嶏細璁剧疆 AppUserModelID
+    try:
+        myappid = 'rabbitcommander.phonecontrol.v21'
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(myappid)
+    except:
+        pass
+        
+    app = QApplication(sys.argv)
+    
+    # Use a per-user Windows mutex so source and packaged launches share one instance.
+    server_name = "RabbitCommander_" + hashlib.sha256(
+        os.path.abspath(sys.executable if getattr(sys, 'frozen', False) else __file__).lower().encode('utf-8')
+    ).hexdigest()[:20]
+    instance_mutex = None
+    if sys.platform == 'win32':
+        mutex_name = 'Local\\' + server_name
+        instance_mutex = ctypes.windll.kernel32.CreateMutexW(None, True, mutex_name)
+        ERROR_ALREADY_EXISTS = 183
+        if ctypes.windll.kernel32.GetLastError() == ERROR_ALREADY_EXISTS:
+            socket = QLocalSocket()
+            socket.connectToServer(server_name)
+            if socket.waitForConnected(2000):
+                socket.write(b"WAKE_UP")
+                socket.waitForBytesWritten(2000)
+            sys.exit(0)
+
+    server = QLocalServer()
+    if not server.listen(server_name):
+        # A stale local endpoint can remain after a forced exit; remove it and retry.
+        QLocalServer.removeServer(server_name)
+        if not server.listen(server_name):
+            if instance_mutex:
+                ctypes.windll.kernel32.ReleaseMutex(instance_mutex)
+                ctypes.windll.kernel32.CloseHandle(instance_mutex)
+            sys.exit(1)
+    
+    # 璁剧疆鍏ㄥ眬搴旂敤绋嬪簭鍥炬爣
+    icon_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "111.ico")
+    if not os.path.exists(icon_path):
+        icon_path = resource_path("111.ico")
+    if os.path.exists(icon_path):
+        app_icon = QIcon(icon_path)
+        app.setWindowIcon(app_icon)
+        
+    app.setFont(QFont("Microsoft YaHei UI", 10))
+    window = PhoneControlApp()
+    window.setWindowIcon(app_icon if 'app_icon' in locals() else QIcon())
+    tray_icon = QSystemTrayIcon(app_icon if 'app_icon' in locals() else QIcon(), window)
+    tray_menu = QMenu()
+    show_action = tray_menu.addAction('\u6253\u5f00\u4e3b\u7a97\u53e3')
+    show_action.triggered.connect(window.show_from_tray)
+    tray_menu.addSeparator()
+    quit_action = tray_menu.addAction('\u5b8c\u5168\u9000\u51fa')
+    quit_action.triggered.connect(window.quit_application)
+    tray_icon.setContextMenu(tray_menu)
+    tray_icon.activated.connect(lambda reason: window.show_from_tray()
+                                if reason == QSystemTrayIcon.ActivationReason.Trigger else None)
+    tray_icon.show()
+    window.tray_icon = tray_icon
+    
+    # 鐩戝惉鏉ヨ嚜鏂板疄渚嬬殑杩炴帴
+    def handle_new_connection():
+        new_socket = server.nextPendingConnection()
+        new_socket.setParent(window)
+        new_socket.readyRead.connect(lambda s=new_socket: handle_wake_message(s))
+        new_socket.disconnected.connect(new_socket.deleteLater)
+
+    def handle_wake_message(new_socket):
+        msg = new_socket.readAll().data().decode(errors='ignore')
+        if msg == "WAKE_UP":
+            window.show_from_tray()
+
+    server.newConnection.connect(handle_new_connection)
+    
+    window.show()
+    sys.exit(app.exec())
+
+
+
+
+

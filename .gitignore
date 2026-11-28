@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.venv/
+build/
+dist/
+appearance.ini
+notification_history.json
+config.local.json
+scrcpy-win64-v5.0.1/
+*.bak
