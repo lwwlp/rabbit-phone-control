@@ -1,3 +1,9 @@
+<div align="center">
+  <img src="assets/screenshots/v2.7-cover.png" alt="兔司令手机设备控制台 V2.7 主界面" width="588">
+  <p><strong>多台手机，一屏掌控</strong><br>通过 USB 或 Wi-Fi 集中查看和管理 Android 设备。</p>
+  <p><a href="https://github.com/lwwlp/rabbit-phone-control/releases/latest">下载 Windows 最新版</a></p>
+</div>
+
 # 兔司令 · 手机设备控制台
 
 当前版本：V2.7
