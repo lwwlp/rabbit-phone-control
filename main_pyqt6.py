@@ -62,7 +62,13 @@ CONFIG_FILE = next((str(path) for path in CONFIG_CANDIDATES if path.is_file()), 
 DEFAULT_CONFIG = {
     "SCRCPY_PATH": r"scrcpy\scrcpy.exe",
     "ADB_PATH": r"scrcpy\adb.exe",
-    "DEVICE_MAP": {},
+    "DEVICE_MAP": {
+        "mn85nrjbzlov4pjz": "兔兔手机",
+        "CYFQP7LF4PINS8GA": "李莉手机",
+        "a210da8f": "大屏手机",
+        "eeec90207d28": "五里店小手机",
+        "9HCIQ8YXEIC6TGQK": "lili新手机"
+    },
     "ADB_TIMEOUT": 5
 }
 
@@ -326,6 +332,28 @@ class NotificationWorker(QThread):
         super().__init__()
         self.devices = devices
 
+    @staticmethod
+    def clock_alarm_is_ringing(device_id, flags):
+        """Check the active audio-focus owner, not the silent countdown card."""
+        try:
+            result = subprocess.run(
+                [ADB_PATH, "-s", device_id, "shell", "dumpsys", "audio"],
+                capture_output=True, timeout=6, creationflags=flags,
+            )
+            if result.returncode != 0:
+                return False
+            output = (result.stdout + result.stderr).decode("utf-8", errors="replace")
+            focus = output.split("Audio Focus stack entries", 1)
+            if len(focus) < 2:
+                return False
+            focus = focus[1].split("No external focus policy", 1)[0]
+            return bool(re.search(
+                r"(?m)^.*pack:\s*com\.android\.deskclock\b.*usage=USAGE_ALARM.*$",
+                focus,
+            ))
+        except Exception:
+            return False
+
     @classmethod
     def read_notifications(cls, device_id):
         flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
@@ -360,6 +388,7 @@ class NotificationWorker(QThread):
 
         notifications = []
         blocks = re.split(r"(?=NotificationRecord[({])", output)
+        clock_audio_active = None
         for block in blocks:
             package = re.search(r"(?:pkg=|package=|opPkg=)([A-Za-z0-9_.]+)", block)
             if not package:
@@ -384,9 +413,25 @@ class NotificationWorker(QThread):
             if not has_sound:
                 defaults = re.search(r"\bdefaults=0x([0-9a-f]+)", block, re.I)
                 has_sound = bool(defaults and (int(defaults.group(1), 16) & 0x1))
-            if not has_sound:
+            # A clock countdown stays in the notification shade while silent.
+            # Only include it once Clock owns the active alarm audio focus.
+            clock_alert = (
+                package_name == 'com.android.deskclock'
+                and bool(re.search(r"channel_id_deskclock_(?:timer|alarm|snooze)", block, re.I))
+            )
+            alarm_ringing = False
+            if clock_alert:
+                if clock_audio_active is None:
+                    clock_audio_active = cls.clock_alarm_is_ringing(device_id, flags)
+                alarm_ringing = clock_audio_active
+                if not alarm_ringing:
+                    continue
+            elif not has_sound:
                 continue
             kind = 'wechat' if package_name == 'com.tencent.mm' else 'sms' if package_name in sms_packages else 'other'
+            app_name = {'wechat': '微信', 'sms': '短信'}.get(kind, package_name)
+            if package_name in {'com.android.deskclock', 'com.google.android.deskclock', 'com.miui.clock'}:
+                app_name = '时钟/闹钟'
             def clean(match):
                 if not match:
                     return ""
@@ -401,10 +446,12 @@ class NotificationWorker(QThread):
             notifications.append({
                 "key": hashlib.sha1((package_name + "|" + title_text + "|" + body_text + "|" + clean(when)).encode("utf-8")).hexdigest(),
                 "package": package_name,
-                "app": {'wechat': '微信', 'sms': '短信'}.get(kind, package_name),
+                "app": app_name,
                 "kind": kind,
                 "title": title_text, "text": body_text, "when": clean(when),
-                "has_sound": True,
+                "has_sound": has_sound or alarm_ringing,
+                "alarm_ringing": alarm_ringing,
+                "alarm_type": ('timer' if 'timer' in block.lower() else 'alarm') if clock_alert else None,
             })
         return notifications
 
@@ -514,11 +561,9 @@ class PhoneControlApp(RabbitWindowMixin, QWidget):
     def handle_scan_results(self, grouped_devices):
         # Update device cards from the latest scan results.
         # 1. 鑾峰彇褰撳墠 UI 涓殑鍗＄墖
-        existing_widgets = {}
-        for i in range(self.device_list_layout.count()):
-            w = self.device_list_layout.itemAt(i).widget()
-            if isinstance(w, DeviceCard):
-                existing_widgets[w.name] = w
+        existing_widgets = {
+            card.name: card for card in self.scroll_content.findChildren(DeviceCard)
+        }
 
         # 2. 鍑嗗鏂版暟鎹垪琛?(杩囨护閲嶅/鏃犳晥椤?
         new_names = sorted(grouped_devices.keys(), key=lambda k: (grouped_devices[k]["status"] != "online", k.casefold()))
@@ -547,16 +592,14 @@ class PhoneControlApp(RabbitWindowMixin, QWidget):
                 elif not is_online:
                     self._notification_connected_at.pop(name, None)
                 existing_widgets[name].update_data(data)
-                # 纭繚椤哄簭姝ｇ‘ (濡傛灉鐢变簬鐘舵€佹敼鍙橀渶瑕佽皟鎹綅缃?
-                if self.device_list_layout.indexOf(existing_widgets[name]) != idx:
-                    self.device_list_layout.removeWidget(existing_widgets[name])
-                    self.device_list_layout.insertWidget(idx, existing_widgets[name])
+                card = existing_widgets[name]
             else:
-                # 鏂板缓鍗＄墖
                 card = DeviceCard(name, data, self)
-                self.device_list_layout.insertWidget(idx, card)
                 if data.get('status') == 'online':
                     self._notification_connected_at[name] = int(time.time() * 1000)
+            self.device_list_layout.removeWidget(card)
+            row, column = divmod(idx, 2)
+            self.device_list_layout.addWidget(card, row, column)
 
         online = sum(grouped_devices[name]['status'] == 'online' for name in visible_names)
         self.set_device_counts(len(visible_names), online)
@@ -610,6 +653,8 @@ class PhoneControlApp(RabbitWindowMixin, QWidget):
         cards = {card.name: card for card in self.scroll_content.findChildren(DeviceCard)}
         new_notification_arrived = False
         for device_name, notifications in results.items():
+            for item in notifications:
+                item['device'] = device_name
             keys = {item['key'] for item in notifications}
             previous = self._notification_keys.get(device_name, set())
             unseen = keys - previous
@@ -618,14 +663,21 @@ class PhoneControlApp(RabbitWindowMixin, QWidget):
                 connected_at = self._notification_connected_at.get(device_name, 0)
                 unseen = {
                     item['key'] for item in notifications
-                    if item.get('when', '').isdigit() and int(item['when']) > connected_at
+                    if item.get('alarm_ringing') or
+                    (item.get('when', '').isdigit() and int(item['when']) > connected_at)
                 }
                 self._seen_notification_devices.add(device_name)
             if unseen:
                 new_notification_arrived = True
             existing = {item['key']: item for item in self._unread_notifications.get(device_name, [])}
+            current_by_key = {item['key']: item for item in notifications}
+            for key, old_item in existing.items():
+                current_item = current_by_key.get(key)
+                if current_item:
+                    old_item.update(current_item)
+                elif old_item.get('alarm_ringing'):
+                    old_item['alarm_ringing'] = False
             for item in notifications:
-                item['device'] = device_name
                 if item['key'] in unseen:
                     self._notification_history.setdefault(device_name, {})[item['key']] = item.copy()
                     if item.get('kind') in ('wechat', 'sms'):
@@ -652,10 +704,10 @@ class PhoneControlApp(RabbitWindowMixin, QWidget):
 
     def show_device_notifications(self, device_name):
         notifications = self._unread_notifications.get(device_name, [])
+        device_id = next((card.data.get('usb') or card.data.get('wifi')
+                          for card in self.scroll_content.findChildren(DeviceCard)
+                          if card.name == device_name and card.data.get('status') == 'online'), None)
         if not notifications:
-            device_id = next((card.data.get('usb') or card.data.get('wifi')
-                              for card in self.scroll_content.findChildren(DeviceCard)
-                              if card.name == device_name and card.data.get('status') == 'online'), None)
             if device_id:
                 notifications = NotificationWorker.read_notifications(device_id)
                 self.update_notifications({device_name: notifications})
@@ -729,9 +781,10 @@ class PhoneControlApp(RabbitWindowMixin, QWidget):
                         time_label = '时间未知'
                 row = QListWidgetItem(f'{source}  ·  {title}\n发出时间：{time_label}\n{body}')
                 row.setData(Qt.ItemDataRole.UserRole, item)
-                row.setForeground(QColor('#FFE08A' if is_wechat else '#8BE4FF' if is_sms else '#DCE6F3'))
-                row.setBackground(QColor('#49351F' if is_wechat else '#17394A' if is_sms else palette['card']))
-                if is_wechat:
+                is_alarm = bool(item.get('alarm_ringing'))
+                row.setForeground(QColor('#FF9AA5' if is_alarm else '#FFE08A' if is_wechat else '#8BE4FF' if is_sms else '#DCE6F3'))
+                row.setBackground(QColor('#4A2532' if is_alarm else '#49351F' if is_wechat else '#17394A' if is_sms else palette['card']))
+                if is_wechat or is_alarm:
                     font = row.font()
                     font.setBold(True)
                     row.setFont(font)
@@ -751,7 +804,63 @@ class PhoneControlApp(RabbitWindowMixin, QWidget):
         clear_history_button.setVisible(tabs.currentIndex() == 2)
         clear_priority_button = QPushButton('清除微信和短信记录')
         clear_priority_button.setVisible(tabs.currentIndex() == 1)
+        stop_alarm_button = QPushButton('停止手机闹铃')
+        stop_alarm_button.setObjectName('StopAlarmButton')
+        stop_alarm_button.setProperty('alarmBlink', False)
+        stop_alarm_button.setMinimumWidth(150)
+        stop_alarm_button.setMinimumHeight(38)
+        stop_alarm_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        stop_alarm_button.setStyleSheet(
+            f"QPushButton#StopAlarmButton {{ background: {glass_surface(scheme, '#FF526B')}; "
+            'color: #FFFFFF; border: 1px solid #FF8495; border-radius: 9px; '
+            'padding: 8px 18px; font-weight: 700; font-size: 13px; }'
+            'QPushButton#StopAlarmButton[alarmBlink="true"] { '
+            'background: qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 #FF866B, stop:1 #E94172); '
+            'border: 2px solid #FFD19A; color: #FFFFFF; }'
+            'QPushButton#StopAlarmButton:disabled { background: #30394A; color: #9AA6B8; '
+            'border: 1px solid #46536A; }'
+        )
+        stop_alarm_glow = QGraphicsDropShadowEffect(stop_alarm_button)
+        stop_alarm_glow.setOffset(0, 0)
+        stop_alarm_glow.setColor(QColor('#FF657A'))
+        stop_alarm_glow.setBlurRadius(0)
+        stop_alarm_button.setGraphicsEffect(stop_alarm_glow)
+        alarm_blink_timer = QTimer(dialog)
+        alarm_blink_timer.setInterval(450)
+
+        def set_alarm_blink(enabled):
+            stop_alarm_button.setProperty('alarmBlink', bool(enabled))
+            stop_alarm_button.style().unpolish(stop_alarm_button)
+            stop_alarm_button.style().polish(stop_alarm_button)
+            stop_alarm_button.update()
+            stop_alarm_glow.setBlurRadius(
+                25 if enabled else 10 if stop_alarm_button.isVisible() and stop_alarm_button.isEnabled() else 0
+            )
+            stop_alarm_glow.setColor(QColor('#FFD17C' if enabled else '#FF657A'))
+
+        def toggle_alarm_blink():
+            set_alarm_blink(not bool(stop_alarm_button.property('alarmBlink')))
+
+        alarm_blink_timer.timeout.connect(toggle_alarm_blink)
+
+        def update_stop_alarm_button(active):
+            active = bool(active)
+            stop_alarm_button.setVisible(active)
+            if active and stop_alarm_button.text() != '已发送停止指令':
+                stop_alarm_button.setEnabled(True)
+                if not alarm_blink_timer.isActive():
+                    set_alarm_blink(False)
+                    alarm_blink_timer.start()
+            else:
+                stop_alarm_button.setEnabled(False)
+                alarm_blink_timer.stop()
+                set_alarm_blink(False)
+                if not active:
+                    stop_alarm_button.setText('停止手机闹铃')
+        stop_alarm_button.setVisible(False)
+        stop_alarm_button.setEnabled(False)
         actions = QHBoxLayout()
+        actions.addWidget(stop_alarm_button)
         actions.addStretch()
         actions.addWidget(clear_priority_button)
         actions.addWidget(clear_history_button)
@@ -769,6 +878,10 @@ class PhoneControlApp(RabbitWindowMixin, QWidget):
 
         def selection_changed(category, row):
             item = row.data(Qt.ItemDataRole.UserRole) if row else None
+            is_active_alarm = bool(
+                category == 'unread' and item and item.get('alarm_ringing')
+            )
+            update_stop_alarm_button(is_active_alarm)
             if item:
                 source = '微信' if item.get('package') == 'com.tencent.mm' else item.get('app', item.get('package', '未知应用'))
                 when = item.get('when') or ''
@@ -818,6 +931,48 @@ class PhoneControlApp(RabbitWindowMixin, QWidget):
             details.clear()
 
         clear_history_button.clicked.connect(clear_history)
+
+        def stop_phone_alarm():
+            category = tab_categories[tabs.currentIndex()]
+            row = lists[category].currentItem()
+            item = row.data(Qt.ItemDataRole.UserRole) if row else None
+            if not device_id or not item or not item.get('alarm_ringing'):
+                return
+            action = ('miui.intent.action.DISMISS_TIMER'
+                      if item.get('alarm_type') == 'timer'
+                      else 'android.intent.action.DISMISS_ALARM')
+            command = [
+                ADB_PATH, '-s', device_id, 'shell', 'am', 'start',
+                '-a', action,
+                '-n', 'com.android.deskclock/.HandleSetAlarmActivity',
+            ]
+            if item.get('alarm_type') != 'timer':
+                command.extend(['--es', 'android.intent.extra.alarm.SEARCH_MODE', 'android.next'])
+            flags = subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0
+            try:
+                result = subprocess.run(command, capture_output=True, timeout=8, creationflags=flags)
+                output = (result.stdout + result.stderr).decode('utf-8', errors='replace')
+                if result.returncode != 0 or 'Permission Denial' in output or 'Error:' in output:
+                    QMessageBox.warning(dialog, '停止闹铃失败', output.strip() or '手机未接受停止指令。')
+                    return
+                stop_alarm_button.setText('已发送停止指令')
+                update_stop_alarm_button(True)
+            except Exception as error:
+                QMessageBox.warning(dialog, '停止闹铃失败', str(error))
+
+        stop_alarm_button.clicked.connect(stop_phone_alarm)
+
+        def refresh_alarm_button():
+            category = tab_categories[tabs.currentIndex()]
+            row = lists[category].currentItem()
+            item = row.data(Qt.ItemDataRole.UserRole) if row else None
+            active = bool(category == 'unread' and item and item.get('alarm_ringing'))
+            update_stop_alarm_button(active)
+
+        alarm_button_timer = QTimer(dialog)
+        alarm_button_timer.setInterval(700)
+        alarm_button_timer.timeout.connect(refresh_alarm_button)
+        alarm_button_timer.start()
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         buttons.rejected.connect(dialog.reject)
         layout.addWidget(buttons)
@@ -1282,8 +1437,4 @@ if __name__ == "__main__":
     
     window.show()
     sys.exit(app.exec())
-
-
-
-
 

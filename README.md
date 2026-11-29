@@ -1,6 +1,6 @@
 # 兔司令 · 手机设备控制台
 
-当前版本：V2.6
+当前版本：V2.7
 
 运行：`python main_pyqt6.py`。依赖安装：`python -m pip install -r requirements.txt`。
 
@@ -18,8 +18,8 @@
 交付时请完整复制 PyInstaller 输出的程序目录，保留目录中的 `scrcpy` 子文件夹及其所有 DLL、`scrcpy-server`、许可证等文件。目录结构示例：
 
 ```text
-手机控制专家2.6/
-  手机控制专家2.6.exe
+手机控制专家2.7/
+  手机控制专家2.7.exe
   config.json
   scrcpy/
     scrcpy.exe
@@ -38,13 +38,13 @@
 打包使用 onedir 布局，使外部 scrcpy 可执行文件及 DLL 与主程序一起分发。推荐使用 spec：
 
 ```powershell
-python -m PyInstaller --noconfirm "手机控制专家2.6.spec"
+python -m PyInstaller --noconfirm "手机控制专家2.7.spec"
 ```
 
 也可用命令行打包：
 
 ```powershell
-python -m PyInstaller --noconfirm --windowed --onedir --name "手机控制专家2.6" --icon="111.ico" --add-data "111.ico;." --add-data "assets;assets" --add-data "config.json;." --add-data "scrcpy;scrcpy" main_pyqt6.py
+python -m PyInstaller --noconfirm --windowed --onedir --name "手机控制专家2.7" --icon="111.ico" --add-data "111.ico;." --add-data "assets;assets" --add-data "config.json;." --add-data "scrcpy;scrcpy" main_pyqt6.py
 ```
 
 角色素材依据聊天中的参考图生成。真实 USB、无线连接和投屏需在设备接入后验证。

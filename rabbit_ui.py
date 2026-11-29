@@ -1,10 +1,11 @@
 """兔司令双主题界面；与 ADB 工作线程分离。"""
 import os
 import sys
-from PyQt6.QtCore import Qt, QEasingCurve, QRectF, QSettings, QTimer, QVariantAnimation
+from PyQt6.QtCore import Qt, QEasingCurve, QPointF, QRectF, QSize, QSettings, QTimer, QVariantAnimation
 from PyQt6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPainterPath, QPen, QPixmap, QIcon
 from PyQt6.QtWidgets import (QWidget, QFrame, QLabel, QPushButton, QVBoxLayout,
-                             QHBoxLayout, QScrollArea, QMenu, QSizePolicy)
+                             QHBoxLayout, QGridLayout, QScrollArea, QMenu, QSizePolicy,
+                             QGraphicsDropShadowEffect)
 from PyQt6.QtGui import QLinearGradient
 
 
@@ -263,6 +264,25 @@ def header_button_icon(role, color):
     return QIcon(pixmap)
 
 
+def notification_bell_icon(color='#E8F4FF'):
+    pixmap = QPixmap(24, 24)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    with QPainter(pixmap) as painter:
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QPen(QColor(color), 1.8, cap=Qt.PenCapStyle.RoundCap))
+        bell = QPainterPath()
+        bell.moveTo(5, 16.5)
+        bell.cubicTo(6.3, 15.2, 6.8, 13.7, 6.8, 11)
+        bell.cubicTo(6.8, 7.1, 8.5, 5, 12, 5)
+        bell.cubicTo(15.5, 5, 17.2, 7.1, 17.2, 11)
+        bell.cubicTo(17.2, 13.7, 17.7, 15.2, 19, 16.5)
+        painter.drawPath(bell)
+        painter.drawLine(QPointF(5, 16.5), QPointF(19, 16.5))
+        painter.drawArc(QRectF(9, 17, 6, 4), 180 * 16, 180 * 16)
+        painter.drawEllipse(QRectF(11.1, 2.5, 1.8, 1.8))
+    return QIcon(pixmap)
+
+
 class RefreshButton(PremiumButton):
     def __init__(self):
         super().__init__('刷新设备')
@@ -304,12 +324,55 @@ class RefreshButton(PremiumButton):
             self.draw_icon(0)
 
 
+class BreathingStatusLabel(QLabel):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.breath_value = 0.0
+        self.breath_animation = QVariantAnimation(self)
+        self.breath_animation.setDuration(1500)
+        self.breath_animation.setLoopCount(-1)
+        self.breath_animation.setEasingCurve(QEasingCurve.Type.InOutSine)
+        self.breath_animation.setStartValue(0.0)
+        self.breath_animation.setKeyValueAt(0.5, 1.0)
+        self.breath_animation.setEndValue(0.0)
+        self.breath_animation.valueChanged.connect(self._set_breath_value)
+
+    def _set_breath_value(self, value):
+        self.breath_value = float(value)
+        self.update()
+
+    def set_online_breathing(self, enabled):
+        if enabled and self.breath_animation.state() != QVariantAnimation.State.Running:
+            self.breath_animation.start()
+        elif not enabled:
+            self.breath_animation.stop()
+            self.breath_value = 0.0
+            self.update()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self.breath_animation.state() != QVariantAnimation.State.Running:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        center = QPointF(12, self.height() / 2)
+        radius = 3.0 + 0.6 * self.breath_value
+        halo_radius = radius + 2.8 * self.breath_value
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(57, 217, 120, int(16 + 54 * self.breath_value)))
+        painter.drawEllipse(center, halo_radius, halo_radius)
+        painter.setBrush(QColor(57, 217, 120))
+        painter.drawEllipse(center, radius, radius)
+
+
 class DeviceCard(QFrame):
     def __init__(self, name, data, parent_app):
         super().__init__()
         self.name, self.data, self.parent_app = name, data, parent_app
         self.call_alert = ''
         self.call_blink_on = False
+        self.answer_blink_on = False
+        self.call_action_pending = False
         self.setObjectName('DeviceCard')
         self.sweep = QVariantAnimation(self)
         self.sweep.setDuration(9000)
@@ -318,13 +381,23 @@ class DeviceCard(QFrame):
         self.sweep.setKeyValueAt(0.65, 1.0)
         self.sweep.setEndValue(1.0)
         self.sweep.valueChanged.connect(lambda _: self.update())
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(18, 14, 18, 14)
+        self.setMinimumHeight(190)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(14, 12, 12, 12)
         layout.setSpacing(10)
+        content = QWidget(self)
+        content_layout = QVBoxLayout(content)
+        content_layout.setContentsMargins(0, 0, 0, 0)
+        content_layout.setSpacing(6)
         top = QHBoxLayout()
+        top.setContentsMargins(0, 0, 0, 0)
+        top.setSpacing(6)
         self.name_label = QLabel(name)
         self.name_label.setObjectName('DeviceName')
-        top.addWidget(self.name_label)
+        self.name_label.setMinimumWidth(0)
+        self.name_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        top.addWidget(self.name_label, 1)
         self.name_breath = QVariantAnimation(self)
         self.name_breath.setDuration(5400)
         self.name_breath.setLoopCount(-1)
@@ -337,70 +410,109 @@ class DeviceCard(QFrame):
         self.device_metrics = QLabel()
         self.device_metrics.setObjectName('DeviceMetrics')
         self.device_metrics.setStyleSheet('color: #ABB6C7; font-size: 13px;')
-        top.addWidget(self.device_metrics)
-        top.addStretch()
-        self.status_label = QLabel()
+        self.status_label = BreathingStatusLabel()
+        self.status_label.setAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft)
         top.addWidget(self.status_label)
-        layout.addLayout(top)
+        content_layout.addLayout(top)
+        self.device_metrics.setMinimumHeight(18)
+        content_layout.addWidget(self.device_metrics)
         self.info = QLabel()
         self.info.setObjectName('Muted')
+        self.info.setWordWrap(True)
         self.info.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        layout.addWidget(self.info)
-        controls = QHBoxLayout()
-        controls.setSpacing(8)
+        content_layout.addWidget(self.info)
+        modes = QHBoxLayout()
+        modes.setContentsMargins(0, 0, 0, 0)
+        modes.setSpacing(6)
         self.usb = QPushButton('USB')
         self.wifi = QPushButton('Wi-Fi')
         for button in (self.usb, self.wifi):
             button.setCheckable(True)
             button.setProperty('kind', 'segment')
-            button.setFixedSize(68, 36)
+            button.setMinimumHeight(38)
+            button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             button.setCursor(Qt.CursorShape.PointingHandCursor)
-            controls.addWidget(button)
-        controls.addStretch()
-        self.btn_clean = PremiumButton('清理后台')
-        self.btn_clean.setFixedSize(90, 36)
-        self.btn_notifications = PremiumButton('通知')
+            modes.addWidget(button, 1)
+        content_layout.addLayout(modes)
+        self.btn_open = PremiumButton('开始控制', is_primary=True)
+        self.btn_open.setMinimumHeight(40)
+        self.btn_open.setMinimumWidth(0)
+        self.btn_open.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        content_layout.addWidget(self.btn_open)
+        for role, button in (('usb', self.usb), ('wifi', self.wifi), ('open', self.btn_open)):
+            button.setProperty('glassRole', role)
+
+        self.call_actions = QWidget()
+        call_actions_layout = QVBoxLayout(self.call_actions)
+        call_actions_layout.setContentsMargins(0, 0, 0, 0)
+        call_actions_layout.setSpacing(4)
+        self.call_detail = QLabel()
+        self.call_detail.setObjectName('CallDetail')
+        call_actions_layout.addWidget(self.call_detail)
+        call_buttons = QHBoxLayout()
+        call_buttons.setContentsMargins(0, 0, 0, 0)
+        call_buttons.setSpacing(6)
+        self.btn_answer = PremiumButton('\u63a5\u542c', is_primary=True)
+        self.btn_answer.setMinimumWidth(0)
+        self.btn_answer.clicked.connect(lambda: self.handle_call('answer'))
+        self.btn_answer_glow = QGraphicsDropShadowEffect(self.btn_answer)
+        self.btn_answer_glow.setOffset(0, 0)
+        self.btn_answer_glow.setColor(QColor('#FF4058'))
+        self.btn_answer_glow.setBlurRadius(0)
+        self.btn_answer.setGraphicsEffect(self.btn_answer_glow)
+        self.answer_blink_timer = QTimer(self)
+        self.answer_blink_timer.setInterval(250)
+        self.answer_blink_timer.timeout.connect(self.toggle_answer_blink)
+        self.btn_decline = PremiumButton('\u62d2\u63a5', is_danger=True)
+        self.btn_decline.setMinimumWidth(0)
+        self.btn_decline.clicked.connect(lambda: self.handle_call('decline'))
+        self.btn_hangup = PremiumButton('\u6302\u65ad', is_danger=True)
+        self.btn_hangup.setMinimumWidth(0)
+        for role, button in zip(('answer', 'decline', 'hangup'),
+                                (self.btn_answer, self.btn_decline, self.btn_hangup)):
+            button.setProperty('glassRole', role)
+            call_buttons.addWidget(button, 1)
+        self.btn_hangup.clicked.connect(lambda: self.handle_call('hangup'))
+        call_actions_layout.addLayout(call_buttons)
+        self.call_actions.setVisible(False)
+        content_layout.addWidget(self.call_actions)
+        layout.addWidget(content, 1)
+
+        divider = QFrame(self)
+        divider.setObjectName('DeviceActionDivider')
+        divider.setFixedWidth(1)
+        divider.setStyleSheet(f"background: {NIGHT_PALETTE['border']}; border: none;")
+        layout.addWidget(divider)
+
+        rail = QWidget(self)
+        rail_layout = QVBoxLayout(rail)
+        rail_layout.setContentsMargins(0, 0, 0, 0)
+        rail_layout.setSpacing(8)
+        self.btn_notifications = PremiumButton('')
         self.btn_notifications.setObjectName('NotificationButton')
         self.btn_notifications.setProperty('glassRole', 'notification')
         self.btn_notifications.setProperty('hasNotifications', False)
         self.btn_notifications.setProperty('notificationPulse', False)
-        self.btn_notifications.setFixedSize(90, 36)
+        self.btn_notifications.setFixedSize(50, 48)
+        self.btn_notifications.setIcon(notification_bell_icon())
+        self.btn_notifications.setIconSize(QSize(22, 22))
         self.btn_notifications.setToolTip('查看这台手机的通知')
         self.btn_notifications.clicked.connect(lambda: self.parent_app.show_device_notifications(self.name))
-        controls.addWidget(self.btn_notifications)
-        controls.addWidget(self.btn_clean)
-        self.btn_open = PremiumButton('开始控制', is_primary=True)
-        self.btn_open.setFixedHeight(36)
-        self.btn_open.setMinimumWidth(140)
-        self.btn_open.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        controls.addWidget(self.btn_open, 1)
-        for role, button in zip(('usb', 'wifi', 'clean', 'open'),
-                                (self.usb, self.wifi, self.btn_clean, self.btn_open)):
-            button.setProperty('glassRole', role)
-        self.btn_answer = PremiumButton('\u63a5\u542c', is_primary=True)
-        self.btn_answer.setMinimumWidth(76)
-        self.btn_answer.clicked.connect(lambda: self.handle_call('answer'))
-        self.btn_decline = PremiumButton('\u62d2\u63a5', is_danger=True)
-        self.btn_decline.setMinimumWidth(76)
-        self.btn_decline.clicked.connect(lambda: self.handle_call('decline'))
-        self.btn_hangup = PremiumButton('\u6302\u65ad', is_danger=True)
-        self.btn_hangup.setMinimumWidth(86)
-        for role, button in zip(('answer', 'decline', 'hangup'),
-                                (self.btn_answer, self.btn_decline, self.btn_hangup)):
-            button.setProperty('glassRole', role)
-        self.btn_hangup.clicked.connect(lambda: self.handle_call('hangup'))
-        layout.addLayout(controls)
-        self.call_actions = QWidget()
-        call_actions_layout = QHBoxLayout(self.call_actions)
-        call_actions_layout.setContentsMargins(0, 0, 0, 0)
-        call_actions_layout.setSpacing(8)
-        self.call_detail = QLabel()
-        self.call_detail.setObjectName('CallDetail')
-        call_actions_layout.addWidget(self.call_detail, 1)
-        call_actions_layout.addWidget(self.btn_answer)
-        call_actions_layout.addWidget(self.btn_decline)
-        call_actions_layout.addWidget(self.btn_hangup)
-        layout.addWidget(self.call_actions)
+        self.notification_count_badge = QLabel('', self.btn_notifications)
+        self.notification_count_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.notification_count_badge.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.notification_count_badge.setStyleSheet(
+            'background: #FF4F94; color: #FFFFFF; border: 1px solid #FFD0E1; '
+            'border-radius: 8px; font-size: 10px; font-weight: 700; padding: 0px;'
+        )
+        self.notification_count_badge.hide()
+        self.btn_clean = PremiumButton('清\n理\n后\n台')
+        self.btn_clean.setFixedSize(50, 112)
+        self.btn_clean.setToolTip('清理手机后台应用')
+        self.btn_clean.setProperty('glassRole', 'clean')
+        rail_layout.addWidget(self.btn_notifications)
+        rail_layout.addWidget(self.btn_clean)
+        layout.addWidget(rail)
         self.usb.clicked.connect(lambda: self.select_mode(False))
         self.wifi.clicked.connect(lambda: self.select_mode(True))
         self.btn_clean.clicked.connect(self.clean_selected)
@@ -459,17 +571,22 @@ class DeviceCard(QFrame):
         t = NIGHT_PALETTE
         scheme = self.parent_app.glass_style
         if self.call_alert:
-            alert_name = {'cellular': '普通电话来电', 'wechat_video': '微信视频来电', 'wechat_voice': '微信语音来电'}.get(self.call_alert, '来电')
-            self.status_label.setText('● ' + alert_name)
+            self.status_label.set_online_breathing(False)
+            self.status_label.setText('● 通话中' if self.call_alert.endswith('_active') else '● 来电')
             tint = '#FF818F' if self.call_blink_on else '#BA5368'
             state = 'hover' if self.call_blink_on else 'normal'
             background = glass_surface(scheme, tint, state)
             self.status_label.setStyleSheet(f"color: #FFFFFF; background: {background}; border-radius: 9px; padding: 3px 10px;")
         else:
-            self.status_label.setText('● 在线' if online else '○ 离线')
-            tint = GLASS_STYLES[scheme][1][-1]
-            background = glass_surface(scheme, tint) if online else t['track']
-            self.status_label.setStyleSheet(f"color: {'#F4FFF9' if online else t['muted']}; background: {background}; border-radius: 9px; padding: 3px 10px;")
+            self.status_label.setText('在线' if online else '离线')
+            self.status_label.set_online_breathing(online)
+            tint = '#39D978' if online else t['track']
+            background = glass_surface(scheme, tint, use_aurora_highlight=False) if online else t['track']
+            left_padding = 24 if online else 10
+            self.status_label.setStyleSheet(
+                f"color: {'#F4FFF9' if online else t['muted']}; background: {background}; "
+                f"border-radius: 9px; padding: 3px 10px 3px {left_padding}px;"
+            )
         parts = []
         if usb:
             parts.append('USB · ' + usb)
@@ -503,6 +620,7 @@ class DeviceCard(QFrame):
             'wechat_voice_active': '\u5fae\u4fe1\u8bed\u97f3\u901a\u8bdd\u4e2d',
         }
         self.call_detail.setText(alert_names.get(self.call_alert, '\u6709\u6765\u7535'))
+        self.btn_open.setVisible(not bool(self.call_alert))
         self.btn_answer.setVisible(bool(self.call_alert) and not active_call)
         self.btn_decline.setVisible(bool(self.call_alert) and not active_call)
         self.btn_hangup.setVisible(active_call)
@@ -510,13 +628,35 @@ class DeviceCard(QFrame):
         self._style_answer_button(active_call)
 
     def _style_answer_button(self, active_call=False):
-        blink = bool(self.call_alert and not active_call and self.call_blink_on)
-        if self.btn_answer.property('callHighlight') != blink:
+        incoming_call = bool(self.call_alert and not active_call)
+        if incoming_call and not self.call_action_pending:
+            if self.answer_blink_timer and not self.answer_blink_timer.isActive():
+                self.answer_blink_on = True
+                self.answer_blink_timer.start()
+        else:
+            self.answer_blink_timer.stop()
+            self.answer_blink_on = False
+        blink = bool(incoming_call and self.answer_blink_on and not self.call_action_pending)
+        alert_active = bool(incoming_call)
+        if (self.btn_answer.property('callHighlight') != blink
+                or self.btn_answer.property('callAlertActive') != alert_active):
+            self.btn_answer.setProperty('callAlertActive', alert_active)
             self.btn_answer.setProperty('callHighlight', blink)
             style = self.btn_answer.style()
             style.unpolish(self.btn_answer)
             style.polish(self.btn_answer)
             self.btn_answer.update()
+        if incoming_call and not self.call_action_pending:
+            self.btn_answer_glow.setColor(QColor('#FFD078' if blink else '#FF4058'))
+            self.btn_answer_glow.setBlurRadius(25 if blink else 11)
+        else:
+            self.btn_answer_glow.setBlurRadius(0)
+
+    def toggle_answer_blink(self):
+        if not self.call_alert or self.call_alert.endswith('_active') or self.call_action_pending:
+            return
+        self.answer_blink_on = not self.answer_blink_on
+        self._style_answer_button(active_call=False)
 
     def handle_call(self, action):
         device_id = self.data.get('usb') or self.data.get('wifi')
@@ -525,13 +665,16 @@ class DeviceCard(QFrame):
             self.parent_app.handle_call(device_id, action, self)
 
     def set_call_action_pending(self, pending):
+        self.call_action_pending = pending
         self.btn_answer.setEnabled(not pending)
         self.btn_decline.setEnabled(not pending)
         self.btn_hangup.setEnabled(not pending)
+        self._style_answer_button(self.call_alert in ('wechat_video_active', 'wechat_voice_active'))
 
     def set_call_alert(self, alert_type):
         self.call_alert = alert_type or ''
         self.call_blink_on = bool(self.call_alert)
+        self.call_action_pending = False
         self.render()
 
     def set_call_blink(self, enabled):
@@ -548,7 +691,7 @@ class DeviceCard(QFrame):
         elif self.data.get('wifi'):
             target_id = self.data['wifi']
         if target_id and hasattr(self.parent_app, 'clean_background'):
-            self.btn_clean.set_loading(True, '清理中…')
+            self.btn_clean.set_loading(True, '清\n理\n中\n…')
             self.parent_app.clean_background(target_id, callback=lambda: self.btn_clean.set_loading(False))
 
     def open_selected(self):
@@ -586,7 +729,15 @@ class DeviceCard(QFrame):
         self.notifications = notifications
         self.notification_blink_on = blinking
         count = len(notifications)
-        self.btn_notifications.setText(f'通知 · {count}' if count else '通知')
+        badge = '' if count == 0 else str(count) if count < 100 else '99+'
+        self.notification_count_badge.setText(badge)
+        badge_width = 18 if len(badge) <= 1 else 25
+        self.notification_count_badge.setFixedSize(badge_width, 17)
+        self.notification_count_badge.move(self.btn_notifications.width() - badge_width - 1, 1)
+        self.notification_count_badge.setVisible(count > 0)
+        self.btn_notifications.setToolTip(
+            f'查看这台手机的通知（{count} 条未读）' if count else '查看这台手机的通知'
+        )
         self.btn_notifications.setEnabled(self.data.get('status') == 'online')
         self.btn_notifications.setProperty('hasNotifications', count > 0)
         self.btn_notifications.setProperty('notificationPulse', bool(count and blinking))
@@ -619,7 +770,7 @@ class RabbitWindowMixin:
         title.setObjectName('Title')
         subtitle = QLabel('手机设备控制台')
         subtitle.setObjectName('Muted')
-        version = QLabel('V2.6')
+        version = QLabel('V2.7')
         version.setObjectName('HeaderVersion')
         for label in (title, subtitle, version):
             names.addWidget(label, alignment=Qt.AlignmentFlag.AlignVCenter)
@@ -675,9 +826,12 @@ class RabbitWindowMixin:
         self.scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.scroll_content = QWidget()
         self.scroll_content.setObjectName('DeviceList')
-        self.device_list_layout = QVBoxLayout(self.scroll_content)
+        self.device_list_layout = QGridLayout(self.scroll_content)
         self.device_list_layout.setContentsMargins(0, 0, 8, 0)
-        self.device_list_layout.setSpacing(12)
+        self.device_list_layout.setHorizontalSpacing(12)
+        self.device_list_layout.setVerticalSpacing(12)
+        self.device_list_layout.setColumnStretch(0, 1)
+        self.device_list_layout.setColumnStretch(1, 1)
         self.device_list_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         self.scroll.setWidget(self.scroll_content)
         main.addWidget(self.scroll, 1)
@@ -726,7 +880,7 @@ class RabbitWindowMixin:
         label, colors = GLASS_STYLES[scheme]
         self.btn_theme.setText(label)
         glass_rules = []
-        device_controls = dict(usb='#54D1FF', wifi='#CB8AFF', clean='#FFAF52', open='#52E894', notification='#FF5A9A')
+        device_controls = dict(usb='#29B9FF', wifi='#CB8AFF', clean='#FFD43B', open='#687BFF', notification='#FF3048')
         roles = device_controls.copy()
         roles.update(answer=colors[-1], decline='#FFA5AB', hangup='#FF7E89')
         for role, color in roles.items():
@@ -752,8 +906,18 @@ class RabbitWindowMixin:
             f'{{ background: {glass_surface(scheme, colors[-1], "hover")}; '
             f'border-color: {colors[-1]}; }}')
         glass_rules.append(
+            'QPushButton[glassRole="answer"][callAlertActive="true"]:enabled '
+            f'{{ background: {glass_surface(scheme, "#B9233D", use_aurora_highlight=False)}; '
+            'color: #FFFFFF; border: 1px solid #FF8A98; font-weight: 700; }')
+        glass_rules.append(
+            'QPushButton[glassRole="answer"][callAlertActive="true"]'
+            '[callHighlight="true"]:enabled '
+            ' { background: qlineargradient(x1:0,y1:0,x2:1,y2:1, '
+            'stop:0 #FF9B62, stop:1 #F3214B); '
+            'color: #FFFFFF; border: 2px solid #FFE1AE; font-weight: 700; }')
+        glass_rules.append(
             'QPushButton[glassRole="notification"][notificationPulse="true"]:enabled '
-            f'{{ background: {glass_surface(scheme, "#FF4F94", "hover")}; '
+            f'{{ background: {glass_surface(scheme, "#FF3048", "hover", use_aurora_highlight=False)}; '
             'color: #FFFFFF; border: 2px solid #FFD0E1; font-weight: 700; }')
         self.setStyleSheet(f"""
             QWidget {{ color: {t['text']}; font-family: 'Microsoft YaHei UI'; font-size: 13px; }}
