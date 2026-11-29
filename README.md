@@ -20,6 +20,17 @@
 
 本地源码版、GitHub 版和打包版使用同一套 JSON schema。`config.default.json` 是不含个人设备信息的通用模板；运行版的 `config.json` 放在程序文件夹内。程序不将这些设置写入 Windows 用户配置目录或注册表。个人配置请用应用内 JSON 导入/导出；不要把含私人设备别名的 `config.json` 提交到仓库。
 
+```json
+{
+  "schema_version": 1,
+  "SCRCPY_PATH": "scrcpy/scrcpy.exe",
+  "ADB_PATH": "scrcpy/adb.exe",
+  "ADB_TIMEOUT": 5,
+  "DEVICE_MAP": {},
+  "GLASS_STYLE": "liquid"
+}
+```
+
 ## 运行源码
 
 ```powershell
