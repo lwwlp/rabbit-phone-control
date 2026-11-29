@@ -3,8 +3,10 @@ __pycache__/
 .venv/
 build/
 dist/
+config.json
+config.json.*
 appearance.ini
+appearance.ini.migrated
 notification_history.json
-config.local.json
 scrcpy-win64-v5.0.1/
 *.bak

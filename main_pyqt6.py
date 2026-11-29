@@ -1,6 +1,6 @@
-from PyQt6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, 
+from PyQt6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
                              QPushButton, QLabel, QFrame, QScrollArea, QDialog, QDialogButtonBox, QPlainTextEdit,
-                             QListWidget, QListWidgetItem, QTabWidget,
+                             QListWidget, QListWidgetItem, QTabWidget, QProgressDialog,
                              QGraphicsDropShadowEffect, QSizePolicy, QMessageBox, QSystemTrayIcon, QMenu)
 from PyQt6.QtCore import Qt, QSize, QPropertyAnimation, QEasingCurve, QTimer, QThread, pyqtSignal, QVariantAnimation, QRect
 from PyQt6.QtGui import QFont, QIcon, QColor, QLinearGradient, QPalette, QBrush, QPainter, QPixmap, QImage
@@ -13,11 +13,15 @@ import ctypes
 import time
 import hashlib
 import tempfile
+import shutil
+import stat
+import zipfile
 import xml.etree.ElementTree as ET
 from datetime import datetime
 
 import json
 from pathlib import Path
+from app_config import APP_DIR, APP_VERSION, CONFIG, CONFIG_WARNING, save_config
 
 def resource_path(relative_path):
     """ 鑾峰彇璧勬簮鐨勭粷瀵硅矾寰勶紝鍏煎 Dev 鍜?PyInstaller """
@@ -35,6 +39,9 @@ def application_dir():
 
 APP_DIR = application_dir()
 PACKAGED_SCRCPY_DIR = APP_DIR / "scrcpy"
+if not PACKAGED_SCRCPY_DIR.is_dir() and getattr(sys, "frozen", False):
+    # PyInstaller 6 stores collected data under _internal by default.
+    PACKAGED_SCRCPY_DIR = Path(getattr(sys, "_MEIPASS", APP_DIR)) / "scrcpy"
 
 def resolve_tool_path(config_value, executable_name):
     """Prefer the bundled official tool; allow a custom config path as fallback."""
@@ -56,32 +63,6 @@ def validate_bundled_tools():
             "\n请从官方 Windows 发行包完整复制文件到程序目录下的 scrcpy 文件夹。"
         )
 
-# 鍔犺浇閰嶇疆
-CONFIG_CANDIDATES = [APP_DIR / "config.json", Path(resource_path("config.json"))]
-CONFIG_FILE = next((str(path) for path in CONFIG_CANDIDATES if path.is_file()), str(APP_DIR / "config.json"))
-DEFAULT_CONFIG = {
-    "SCRCPY_PATH": r"scrcpy\scrcpy.exe",
-    "ADB_PATH": r"scrcpy\adb.exe",
-    "DEVICE_MAP": {
-        "mn85nrjbzlov4pjz": "兔兔手机",
-        "CYFQP7LF4PINS8GA": "李莉手机",
-        "a210da8f": "大屏手机",
-        "eeec90207d28": "五里店小手机",
-        "9HCIQ8YXEIC6TGQK": "lili新手机"
-    },
-    "ADB_TIMEOUT": 5
-}
-
-def load_config():
-    if os.path.exists(CONFIG_FILE):
-        try:
-            with open(CONFIG_FILE, 'r', encoding='utf-8') as f:
-                return {**DEFAULT_CONFIG, **json.load(f)}
-        except Exception:
-            pass
-    return DEFAULT_CONFIG
-
-CONFIG = load_config()
 SCRCPY_PATH = resolve_tool_path(CONFIG["SCRCPY_PATH"], "scrcpy.exe")
 ADB_PATH = resolve_tool_path(CONFIG["ADB_PATH"], "adb.exe")
 DEVICE_MAP = CONFIG["DEVICE_MAP"]
@@ -107,6 +88,114 @@ class CommandWorker(QThread):
             self.finished.emit(result)
         except Exception as e:
             self.error.emit(str(e))
+
+
+NAS_UPDATE_ROOT = Path(r"\\nas\固态移动硬盘\Codex软件升级仓库")
+UPDATE_PRODUCT_ID = "rabbit-phone-control"
+UPDATE_PLATFORM = "windows-x64"
+
+
+def numeric_version(value):
+    if not isinstance(value, str) or not re.fullmatch(r"\d+(?:\.\d+){1,3}", value):
+        raise ValueError("升级清单中的版本号格式无效。")
+    parts = tuple(int(part) for part in value.split("."))
+    return parts + (0,) * (4 - len(parts))
+
+
+class NasUpdateCheckWorker(QThread):
+    update_found = pyqtSignal(dict)
+    failed = pyqtSignal(str)
+
+    def run(self):
+        try:
+            product_root = NAS_UPDATE_ROOT / UPDATE_PRODUCT_ID
+            manifest_path = product_root / f"latest-{UPDATE_PLATFORM}.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if not isinstance(manifest, dict) or manifest.get("schema_version") != 1:
+                raise ValueError("NAS 版本清单格式不受支持。")
+            if (manifest.get("product_id") != UPDATE_PRODUCT_ID
+                    or manifest.get("platform") != UPDATE_PLATFORM):
+                raise ValueError("NAS 版本清单与本软件或平台不匹配。")
+            current = numeric_version(APP_VERSION)
+            latest = numeric_version(manifest.get("version"))
+            if latest <= current:
+                self.update_found.emit({"up_to_date": True, "version": manifest.get("version")})
+                return
+
+            package_name = manifest.get("package")
+            entry_point = manifest.get("entry_point")
+            package_parts = Path(str(package_name).replace("/", os.sep))
+            entry_parts = Path(str(entry_point).replace("/", os.sep))
+            if (package_parts.is_absolute() or ".." in package_parts.parts
+                    or entry_parts.is_absolute() or ".." in entry_parts.parts
+                    or not str(entry_point).lower().endswith(".exe")):
+                raise ValueError("升级清单中的安装包路径或启动程序无效。")
+            package_path = (product_root / package_parts).resolve(strict=True)
+            product_resolved = product_root.resolve(strict=True)
+            if os.path.commonpath((str(product_resolved), str(package_path))) != str(product_resolved):
+                raise ValueError("安装包路径超出了 NAS 软件目录。")
+            size = manifest.get("size_bytes")
+            digest = manifest.get("sha256")
+            if not isinstance(size, int) or size < 1 or package_path.stat().st_size != size:
+                raise ValueError("NAS 安装包大小与版本清单不一致。")
+            if not isinstance(digest, str) or not re.fullmatch(r"[a-fA-F0-9]{64}", digest):
+                raise ValueError("NAS 版本清单缺少有效的 SHA-256。")
+            notes = manifest.get("release_notes", [])
+            if isinstance(notes, str):
+                notes = [notes]
+            if not isinstance(notes, list) or any(not isinstance(note, str) for note in notes):
+                notes = []
+            self.update_found.emit({
+                "up_to_date": False,
+                "version": manifest["version"],
+                "package_path": str(package_path),
+                "entry_point": str(entry_point),
+                "size_bytes": size,
+                "sha256": digest.lower(),
+                "release_notes": notes,
+            })
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class NasPackageDownloadWorker(QThread):
+    progress = pyqtSignal(int)
+    downloaded = pyqtSignal(str)
+    failed = pyqtSignal(str)
+
+    def __init__(self, manifest):
+        super().__init__()
+        self.manifest = manifest
+
+    def run(self):
+        target = None
+        try:
+            temp_dir = Path(tempfile.gettempdir()) / "rabbit-phone-control-updates"
+            temp_dir.mkdir(parents=True, exist_ok=True)
+            fd, target_name = tempfile.mkstemp(prefix="update-", suffix=".zip", dir=temp_dir)
+            os.close(fd)
+            target = Path(target_name)
+            digest = hashlib.sha256()
+            copied = 0
+            with open(self.manifest["package_path"], "rb") as source, target.open("wb") as output:
+                while True:
+                    block = source.read(1024 * 1024)
+                    if not block:
+                        break
+                    output.write(block)
+                    digest.update(block)
+                    copied += len(block)
+                    self.progress.emit(min(100, int(copied * 100 / self.manifest["size_bytes"])))
+            if copied != self.manifest["size_bytes"]:
+                raise ValueError("下载包大小不完整。")
+            if digest.hexdigest().lower() != self.manifest["sha256"]:
+                raise ValueError("SHA-256 校验失败，已拒绝安装。")
+            self.downloaded.emit(str(target))
+        except Exception as exc:
+            if target and target.exists():
+                target.unlink(missing_ok=True)
+            self.failed.emit(str(exc))
+
 
 class ADBWorker(QThread):
     """寮傛 ADB 璁惧鎵弿鍣紝鍖呭惈浼樺寲鍚庣殑瓒呮椂鍜岃嚜鎰堥€昏緫"""
@@ -461,6 +550,7 @@ class NotificationWorker(QThread):
 
 
 from rabbit_ui import RabbitWindowMixin, DeviceCard, GLASS_STYLES, NIGHT_PALETTE, glass_surface
+from device_settings import DeviceConfigDialog
 
 class PhoneControlApp(RabbitWindowMixin, QWidget):
     def __init__(self, start_scanning=True):
@@ -474,7 +564,11 @@ class PhoneControlApp(RabbitWindowMixin, QWidget):
         self._priority_notification_history = {}
         self._seen_notification_devices = set()
         self._notification_connected_at = {}
+        self.app_config = CONFIG
+        self.persist_app_config = self.persist_config
         self.initUI()
+        if CONFIG_WARNING:
+            QTimer.singleShot(0, lambda: QMessageBox.warning(self, "配置文件", CONFIG_WARNING))
         self.notification_blink_timer = QTimer(self)
         self.notification_blink_timer.setInterval(500)
         self.notification_blink_timer.timeout.connect(self.toggle_notification_blink)
@@ -503,6 +597,156 @@ class PhoneControlApp(RabbitWindowMixin, QWidget):
             QTimer.singleShot(1000, self.check_device_metrics)
         else:
             self.timer.stop()
+
+    def persist_config(self):
+        try:
+            save_config(CONFIG)
+            return True
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(
+                self, "保存设置失败",
+                f"无法在程序文件夹保存 config.json：\n{exc}"
+            )
+            return False
+
+    def manage_device_config(self):
+        dialog = DeviceConfigDialog(
+            self,
+            DEVICE_MAP,
+            CONFIG,
+            self.persist_config,
+            self.refresh_devices,
+        )
+        dialog.exec()
+
+    def check_nas_update(self):
+        if hasattr(self, "update_check_worker") and self.update_check_worker.isRunning():
+            return
+        if not getattr(sys, "frozen", False):
+            QMessageBox.information(
+                self, "在线升级",
+                "在线升级适用于已打包的程序。开发源码时请使用最新打包版本。"
+            )
+            return
+        self.btn_update.setEnabled(False)
+        self.btn_update.setText("正在检查…")
+        self.update_check_worker = NasUpdateCheckWorker()
+        self.update_check_worker.update_found.connect(self.handle_nas_update_result)
+        self.update_check_worker.failed.connect(self.handle_nas_update_error)
+        self.update_check_worker.start()
+
+    def handle_nas_update_error(self, message):
+        if hasattr(self, "update_progress"):
+            self.update_progress.close()
+        self.btn_update.setEnabled(True)
+        self.btn_update.setText("在线升级")
+        QMessageBox.warning(
+            self, "检查更新失败",
+            f"无法读取 NAS 更新信息；软件仍可正常使用。\n{message}"
+        )
+
+    def handle_nas_update_result(self, result):
+        self.btn_update.setEnabled(True)
+        self.btn_update.setText("在线升级")
+        if result.get("up_to_date"):
+            QMessageBox.information(
+                self, "在线升级",
+                f"当前版本 V{APP_VERSION} 已是最新版本。"
+            )
+            return
+        notes = result.get("release_notes") or ["本次版本包含改进和问题修复。"]
+        notes_text = "\n".join(f"• {note}" for note in notes)
+        size_mb = result["size_bytes"] / (1024 * 1024)
+        answer = QMessageBox.question(
+            self, "发现新版本",
+            f"当前版本：V{APP_VERSION}\n最新版本：V{result['version']}\n"
+            f"下载大小：{size_mb:.1f} MB\n\n{notes_text}\n\n现在下载并安装吗？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self.download_nas_update(result)
+
+    def download_nas_update(self, manifest):
+        self.btn_update.setEnabled(False)
+        self.btn_update.setText("下载中…")
+        self.update_progress = QProgressDialog("正在从 NAS 下载更新包…", None, 0, 100, self)
+        self.update_progress.setWindowTitle("在线升级")
+        self.update_progress.setWindowModality(Qt.WindowModality.WindowModal)
+        self.update_progress.setAutoClose(False)
+        self.update_progress.setAutoReset(False)
+        self.update_progress.show()
+        self.update_download_worker = NasPackageDownloadWorker(manifest)
+        self.update_download_worker.progress.connect(self.update_progress.setValue)
+        self.update_download_worker.downloaded.connect(
+            lambda package: self.install_nas_update(package, manifest["entry_point"])
+        )
+        self.update_download_worker.failed.connect(self.handle_nas_update_error)
+        self.update_download_worker.start()
+
+    def install_nas_update(self, package_path, entry_point):
+        self.update_progress.close()
+        try:
+            if not APP_DIR.is_dir() or not os.access(APP_DIR, os.W_OK):
+                raise PermissionError("程序文件夹不可写。请将软件放在可写文件夹后再升级。")
+            entry = Path(entry_point)
+            if entry.is_absolute() or ".." in entry.parts or entry.suffix.lower() != ".exe":
+                raise ValueError("更新清单中的启动文件路径无效。")
+
+            staging = Path(tempfile.mkdtemp(
+                prefix=APP_DIR.name + ".update-",
+                dir=str(APP_DIR.parent),
+            ))
+            staging_resolved = staging.resolve()
+            with zipfile.ZipFile(package_path, "r") as archive:
+                unpacked_size = 0
+                for info in archive.infolist():
+                    member = info.filename.replace("\\", "/")
+                    member_posix = Path(member)
+                    mode = (info.external_attr >> 16) & 0xFFFF
+                    if (member.startswith("/") or any(":" in part for part in member.split("/"))
+                            or ".." in member_posix.parts or stat.S_ISLNK(mode)):
+                        raise ValueError("安装包包含不安全的文件路径。")
+                    unpacked_size += info.file_size
+                    if unpacked_size > 1024 * 1024 * 1024:
+                        raise ValueError("安装包解压后的体积超过 1 GB。")
+                    output = (staging / member).resolve()
+                    if os.path.commonpath((str(staging_resolved), str(output))) != str(staging_resolved):
+                        raise ValueError("安装包文件超出了暂存目录。")
+                archive.extractall(staging)
+            new_exe = staging / entry
+            if not new_exe.is_file():
+                raise ValueError("安装包中找不到新版本的启动程序。")
+
+            helper_source = Path(resource_path("update_helper.ps1"))
+            if not helper_source.is_file():
+                raise FileNotFoundError("找不到随程序提供的更新助手。")
+            helper_path = Path(tempfile.gettempdir()) / f"rabbit-update-{os.getpid()}.ps1"
+            shutil.copy2(helper_source, helper_path)
+            powershell = shutil.which("powershell.exe") or shutil.which("powershell")
+            if not powershell:
+                raise FileNotFoundError("本机找不到 Windows PowerShell。")
+            arguments = [
+                powershell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(helper_path),
+                "-InstallDir", str(APP_DIR), "-StagingDir", str(staging),
+                "-ParentPid", str(os.getpid()), "-NewEntryPoint", str(entry),
+                "-OldEntryPoint", Path(sys.executable).name,
+                "-DownloadedPackage", str(package_path),
+            ]
+            flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+            subprocess.Popen(arguments, close_fds=True, creationflags=flags)
+            self.btn_update.setText("正在安装…")
+            QApplication.quit()
+        except Exception as exc:
+            self.btn_update.setEnabled(True)
+            self.btn_update.setText("在线升级")
+            try:
+                if "staging" in locals() and staging.exists():
+                    shutil.rmtree(staging, ignore_errors=True)
+                Path(package_path).unlink(missing_ok=True)
+            except OSError:
+                pass
+            QMessageBox.warning(self, "安装准备失败", str(exc))
 
     def activate_window(self):
         # Restore minimized windows and ask Windows to foreground this instance.
@@ -581,6 +825,13 @@ class PhoneControlApp(RabbitWindowMixin, QWidget):
                 widget.deleteLater()
                 del existing_widgets[name]
 
+        for index in range(self.device_list_layout.count() - 1, -1, -1):
+            item = self.device_list_layout.itemAt(index)
+            widget = item.widget()
+            if widget and widget.objectName() == "DeviceCardSeparator":
+                self.device_list_layout.removeWidget(widget)
+                widget.deleteLater()
+
         for idx, name in enumerate(visible_names):
             data = grouped_devices[name]
             if name in existing_widgets:
@@ -599,7 +850,21 @@ class PhoneControlApp(RabbitWindowMixin, QWidget):
                     self._notification_connected_at[name] = int(time.time() * 1000)
             self.device_list_layout.removeWidget(card)
             row, column = divmod(idx, 2)
-            self.device_list_layout.addWidget(card, row, column)
+            self.device_list_layout.addWidget(card, row * 2, column * 2)
+
+        card_rows = (len(visible_names) + 1) // 2
+        for row in range(card_rows):
+            row_start = row * 2
+            if row * 2 + 1 < len(visible_names):
+                divider = QFrame(self.scroll_content)
+                divider.setObjectName("DeviceCardSeparator")
+                divider.setFixedWidth(1)
+                self.device_list_layout.addWidget(divider, row_start, 1, 1, 1)
+            if row + 1 < card_rows:
+                divider = QFrame(self.scroll_content)
+                divider.setObjectName("DeviceCardSeparator")
+                divider.setFixedHeight(1)
+                self.device_list_layout.addWidget(divider, row_start + 1, 0, 1, 3)
 
         online = sum(grouped_devices[name]['status'] == 'online' for name in visible_names)
         self.set_device_counts(len(visible_names), online)

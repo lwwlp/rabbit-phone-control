@@ -1,6 +1,8 @@
 {
+  "schema_version": 1,
   "SCRCPY_PATH": "scrcpy/scrcpy.exe",
   "ADB_PATH": "scrcpy/adb.exe",
+  "ADB_TIMEOUT": 5,
   "DEVICE_MAP": {},
-  "ADB_TIMEOUT": 5
+  "GLASS_STYLE": "liquid"
 }

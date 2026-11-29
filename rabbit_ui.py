@@ -1,7 +1,7 @@
 """兔司令双主题界面；与 ADB 工作线程分离。"""
 import os
 import sys
-from PyQt6.QtCore import Qt, QEasingCurve, QPointF, QRectF, QSize, QSettings, QTimer, QVariantAnimation
+from PyQt6.QtCore import Qt, QEasingCurve, QPointF, QRectF, QSize, QTimer, QVariantAnimation
 from PyQt6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPainterPath, QPen, QPixmap, QIcon
 from PyQt6.QtWidgets import (QWidget, QFrame, QLabel, QPushButton, QVBoxLayout,
                              QHBoxLayout, QGridLayout, QScrollArea, QMenu, QSizePolicy,
@@ -749,9 +749,7 @@ class DeviceCard(QFrame):
 
 class RabbitWindowMixin:
     def initUI(self):
-        settings_dir = os.path.dirname(sys.executable) if getattr(sys, 'frozen', False) else os.path.dirname(__file__)
-        self.settings = QSettings(os.path.join(settings_dir, 'appearance.ini'), QSettings.Format.IniFormat)
-        self.glass_style = self.settings.value('glass_style', 'liquid')
+        self.glass_style = self.app_config.get('GLASS_STYLE', 'liquid')
         if self.glass_style not in GLASS_STYLES:
             self.glass_style = 'liquid'
         self.setWindowTitle('兔司令 · 手机设备控制台')
@@ -770,7 +768,7 @@ class RabbitWindowMixin:
         title.setObjectName('Title')
         subtitle = QLabel('手机设备控制台')
         subtitle.setObjectName('Muted')
-        version = QLabel('V2.7')
+        version = QLabel('V2.8')
         version.setObjectName('HeaderVersion')
         for label in (title, subtitle, version):
             names.addWidget(label, alignment=Qt.AlignmentFlag.AlignVCenter)
@@ -779,7 +777,7 @@ class RabbitWindowMixin:
         self.btn_theme = PremiumButton('')
         self.btn_theme.setObjectName('ThemeButton')
         self.btn_theme.setIcon(header_button_icon('ThemeButton', '#DDCBFF'))
-        self.btn_theme.setToolTip('循环切换玻璃样式，自动记住选择')
+        self.btn_theme.setToolTip('循环切换玻璃样式，保存在程序文件夹 config.json')
         self.btn_theme.clicked.connect(self.cycle_glass_style)
         header.addWidget(self.btn_theme)
         self.btn_quit = PremiumButton('\u5b8c\u5168\u9000\u51fa')
@@ -828,10 +826,11 @@ class RabbitWindowMixin:
         self.scroll_content.setObjectName('DeviceList')
         self.device_list_layout = QGridLayout(self.scroll_content)
         self.device_list_layout.setContentsMargins(0, 0, 8, 0)
-        self.device_list_layout.setHorizontalSpacing(12)
-        self.device_list_layout.setVerticalSpacing(12)
+        self.device_list_layout.setHorizontalSpacing(8)
+        self.device_list_layout.setVerticalSpacing(6)
         self.device_list_layout.setColumnStretch(0, 1)
-        self.device_list_layout.setColumnStretch(1, 1)
+        self.device_list_layout.setColumnMinimumWidth(1, 1)
+        self.device_list_layout.setColumnStretch(2, 1)
         self.device_list_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         self.scroll.setWidget(self.scroll_content)
         main.addWidget(self.scroll, 1)
@@ -840,8 +839,14 @@ class RabbitWindowMixin:
         status.setObjectName('Muted')
         footer.addWidget(status)
         footer.addStretch()
+        self.btn_update = PremiumButton('在线升级')
+        self.btn_update.setObjectName('UpdateButton')
+        self.btn_update.setToolTip('从 NAS 检查并安装最新版本')
+        self.btn_update.clicked.connect(self.check_nas_update)
+        footer.addWidget(self.btn_update)
         self.btn_kill = PremiumButton('更多工具')
         menu = QMenu(self.btn_kill)
+        menu.addAction('设备命名与 JSON 配置…', self.manage_device_config)
         menu.addAction('重启连接服务', self.kill_server)
         self.btn_kill.setMenu(menu)
         footer.addWidget(self.btn_kill)
@@ -870,8 +875,8 @@ class RabbitWindowMixin:
     def cycle_glass_style(self):
         styles = tuple(GLASS_STYLES)
         self.glass_style = styles[(styles.index(self.glass_style) + 1) % len(styles)]
-        self.settings.setValue('glass_style', self.glass_style)
-        self.settings.sync()
+        self.app_config['GLASS_STYLE'] = self.glass_style
+        self.persist_app_config()
         self.apply_theme()
 
     def apply_theme(self):
@@ -880,6 +885,12 @@ class RabbitWindowMixin:
         label, colors = GLASS_STYLES[scheme]
         self.btn_theme.setText(label)
         glass_rules = []
+        separator = QColor(colors[0])
+        separator.setAlpha(125)
+        separator_color = (
+            f"rgba({separator.red()}, {separator.green()}, "
+            f"{separator.blue()}, {separator.alpha()})"
+        )
         device_controls = dict(usb='#29B9FF', wifi='#CB8AFF', clean='#FFD43B', open='#687BFF', notification='#FF3048')
         roles = device_controls.copy()
         roles.update(answer=colors[-1], decline='#FFA5AB', hangup='#FF7E89')
@@ -942,6 +953,7 @@ class RabbitWindowMixin:
             QFrame#DeviceCounts QLabel {{ color: #B6C4D6; font-size: 12px; }}
             QFrame#Hero {{ background: {t['hero']}; border-radius: 18px; }}
             QFrame#DeviceCard {{ background: {t['card']}; border: 1px solid {t['border']}; border-radius: 14px; }}
+            QFrame#DeviceCardSeparator {{ background: {separator_color}; border: none; }}
             QFrame#DeviceCard:hover {{ border-color: {t['muted']}; }}
             QFrame#DeviceCard[deviceOnline="true"] {{
                 background: qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 #3A3020, stop:1 #25262D);
@@ -979,11 +991,20 @@ class RabbitWindowMixin:
             QPushButton#RefreshButton:focus {{ border-color: #C4EFFF; border-style: dashed; }}
             QPushButton#RefreshButton:pressed {{ background: #102036; }}
             QPushButton#RefreshButton:disabled {{ background: #14243A; color: #A9CCE4; border-color: #466989; }}
+            QPushButton#UpdateButton {{ color: #D7F0FF; border: 1px solid {colors[0]}; background: #14243A; }}
+            QPushButton#UpdateButton:hover {{ background: #1A3450; border-color: #C4EFFF; }}
+            QPushButton#UpdateButton:disabled {{ color: {t['dim']}; background: {t['disabled']}; border-color: {t['border']}; }}
             QScrollBar:vertical {{ background: {t['bg']}; width: 7px; }}
             QScrollBar::handle:vertical {{ background: {t['border']}; min-height: 35px; border-radius: 3px; }}
             QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0px; }}
             QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: transparent; }}
             QMenu, QMessageBox {{ background: {t['card']}; }}
+            QDialog {{ background: {t['bg']}; color: {t['text']}; }}
+            QLineEdit, QListWidget, QPlainTextEdit {{
+                background: {t['track']}; color: {t['text']};
+                border: 1px solid {t['border']}; border-radius: 7px; padding: 6px;
+            }}
+            QListWidget::item:selected {{ background: {t['accent']}; color: {t['onaccent']}; }}
             QMenu {{ border: 1px solid {t['border']}; padding: 6px; }}
             QMenu::item {{ padding: 9px 20px; }}
             QMenu::item:selected {{ background: {t['track']}; }}
