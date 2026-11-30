@@ -45,7 +45,10 @@ def glass_surface(scheme, color, state='normal', use_aurora_highlight=True):
 class BannerCarousel(QWidget):
     def __init__(self, parent):
         super().__init__(parent)
-        names = ('night-workbench.png', 'banner-snow.png', 'banner-aurora.png', 'banner-maya.png')
+        names = (
+            'night-workbench.png', 'banner-snow.png', 'banner-aurora.png',
+            'banner-maya.png', 'banner-great-wall.png',
+        )
         self.images = [(page, pixmap) for page, name in enumerate(names, 1)
                        if not (pixmap := QPixmap(asset(name))).isNull()]
         self.index = 0
@@ -165,10 +168,12 @@ class BannerCarousel(QWidget):
             2: (0.038, 0.365, 0.463, 0.625),
             3: (0.034, 0.36, 0.462, 0.615),
             4: (0.059, 0.40, 0.478, 0.665),
+            5: (0.045, 0.22, 0.485, 0.78),
         }[page]
-        self.draw_banner_copy(painter, target, left, top, right, bottom)
+        headline = '兔司令 · 月下长城' if page == 5 else None
+        self.draw_banner_copy(painter, target, left, top, right, bottom, headline)
 
-    def draw_banner_copy(self, painter, target, left, top, right, bottom):
+    def draw_banner_copy(self, painter, target, left, top, right, bottom, headline=None):
         panel = QRectF(
             target.x() + left * target.width(),
             target.y() + top * target.height(),
@@ -181,12 +186,29 @@ class BannerCarousel(QWidget):
         painter.drawRoundedRect(panel, 6, 6)
         font = QFont('Microsoft YaHei UI')
         font.setBold(True)
-        first = QRectF(panel.x() + 5, panel.y(), panel.width() - 10, panel.height() * 0.53)
-        second = QRectF(first.x(), first.bottom(), first.width(), panel.height() * 0.47)
-        for line, text, size, color in (
-            (first, '连接状态与来电提醒，一目了然', 15, '#F3F8FF'),
-            (second, 'USB 直连 · Wi-Fi 无线 · 来电即时提醒', 13, '#A9E9FF'),
-        ):
+        text_x = panel.x() + 5
+        text_width = panel.width() - 10
+        if headline:
+            row_heights = (0.34, 0.31, 0.35)
+            row_specs = (
+                (headline, 19, '#F3F8FF'),
+                ('多台手机，一屏掌控', 15, '#F3F8FF'),
+                ('USB 直连 · Wi-Fi 无线 · 来电即时提醒', 12, '#A9E9FF'),
+            )
+            y = panel.y()
+            rows = []
+            for height, (text, size, color) in zip(row_heights, row_specs):
+                row_height = panel.height() * height
+                rows.append((QRectF(text_x, y, text_width, row_height), text, size, color))
+                y += row_height
+        else:
+            first = QRectF(text_x, panel.y(), text_width, panel.height() * 0.53)
+            second = QRectF(first.x(), first.bottom(), first.width(), panel.height() * 0.47)
+            rows = (
+                (first, '连接状态与来电提醒，一目了然', 15, '#F3F8FF'),
+                (second, 'USB 直连 · Wi-Fi 无线 · 来电即时提醒', 13, '#A9E9FF'),
+            )
+        for line, text, size, color in rows:
             font.setPixelSize(size)
             text_width = QFontMetricsF(font).horizontalAdvance(text)
             if text_width > line.width():
@@ -365,15 +387,153 @@ class BreathingStatusLabel(QLabel):
         painter.drawEllipse(center, radius, radius)
 
 
+class VerticalInfoRoll(QLabel):
+    """Cycle device details with a short vertical slide animation."""
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.messages = []
+        self.message_index = 0
+        self.slide_offset = 0.0
+        self.setFixedHeight(20)
+        # The QLabel text contains every rotating message joined together.
+        # Its natural size can be wider than a device-grid column, so make
+        # the label yield horizontal space to the card and let paintEvent
+        # clip/elide each visible message to the actual width.
+        self.setMinimumWidth(0)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.animation = QVariantAnimation(self)
+        self.animation.setDuration(420)
+        self.animation.setEasingCurve(QEasingCurve.Type.InOutCubic)
+        self.animation.valueChanged.connect(self.set_slide_offset)
+        self.animation.finished.connect(self.finish_slide)
+        self.timer = QTimer(self)
+        self.timer.setInterval(3000)
+        self.timer.timeout.connect(self.advance_message)
+
+    def set_messages(self, messages):
+        messages = [str(message) for message in messages if message]
+        if messages == self.messages:
+            return
+        self.timer.stop()
+        self.animation.stop()
+        self.messages = messages
+        self.message_index = 0
+        self.slide_offset = 0.0
+        super().setText('  ·  '.join(messages))
+        self.setToolTip('\n'.join(messages))
+        if len(messages) > 1 and self.isVisible():
+            self.timer.start()
+        self.update()
+
+    def set_slide_offset(self, value):
+        self.slide_offset = float(value)
+        self.update()
+
+    def advance_message(self):
+        if len(self.messages) < 2 or self.animation.state() == QVariantAnimation.State.Running:
+            return
+        self.animation.setStartValue(0.0)
+        self.animation.setEndValue(float(self.height()))
+        self.animation.start()
+
+    def finish_slide(self):
+        if self.messages:
+            self.message_index = (self.message_index + 1) % len(self.messages)
+        self.slide_offset = 0.0
+        self.update()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if len(self.messages) > 1:
+            self.timer.start()
+
+    def hideEvent(self, event):
+        self.timer.stop()
+        self.animation.stop()
+        self.slide_offset = 0.0
+        super().hideEvent(event)
+
+    def paintEvent(self, event):
+        if not self.messages:
+            super().paintEvent(event)
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setClipRect(self.rect())
+        font = QFont('Microsoft YaHei UI')
+        font.setPixelSize(12)
+        font.setWeight(QFont.Weight.Bold)
+        font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 0.25)
+        metrics = QFontMetricsF(font)
+        baseline = (self.height() - metrics.height()) / 2 + metrics.ascent()
+
+        def draw_path(path, colors):
+            bounds = path.boundingRect()
+            if bounds.isEmpty():
+                return
+            glow = QColor(colors[1])
+            glow.setAlpha(85)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(glow, 3.2, cap=Qt.PenCapStyle.RoundCap, join=Qt.PenJoinStyle.RoundJoin))
+            painter.drawPath(path)
+            gradient = QLinearGradient(bounds.left(), bounds.top(), bounds.right(), bounds.bottom())
+            gradient.setColorAt(0.0, QColor(colors[0]))
+            gradient.setColorAt(0.52, QColor('#FFFFFF'))
+            gradient.setColorAt(1.0, QColor(colors[2]))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(gradient)
+            painter.drawPath(path)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(QColor(255, 255, 255, 100), 0.55))
+            painter.drawPath(path)
+
+        def draw_billboard(message, y):
+            text = metrics.elidedText(message, Qt.TextElideMode.ElideRight, max(1, self.width() - 3))
+            if message.startswith('当前连接：') and text.startswith('当前连接：'):
+                prefix = '当前连接：'
+                prefix_path = QPainterPath()
+                prefix_path.addText(1, y, font, prefix)
+                suffix_path = QPainterPath()
+                suffix_path.addText(1 + metrics.horizontalAdvance(prefix), y, font, text[len(prefix):])
+                draw_path(prefix_path, ('#FFA4F2', '#FF67C7', '#FFE08A'))
+                draw_path(suffix_path, ('#8CFFC8', '#FFE36B', '#73E4FF'))
+                return
+            path = QPainterPath()
+            path.addText(1, y, font, text)
+            colors = (
+                ('#9AF5FF', '#63C9FF', '#D6B6FF') if message.startswith('Android ')
+                else ('#8CFFC8', '#FFE36B', '#73E4FF')
+            )
+            draw_path(path, colors)
+
+        current = self.messages[self.message_index]
+        draw_billboard(current, baseline - self.slide_offset)
+        if len(self.messages) > 1 and self.slide_offset:
+            following = self.messages[(self.message_index + 1) % len(self.messages)]
+            draw_billboard(following, baseline + self.height() - self.slide_offset)
+
+
 class DeviceCard(QFrame):
     def __init__(self, name, data, parent_app):
         super().__init__()
         self.name, self.data, self.parent_app = name, data, parent_app
+        self.android_version = ''
         self.call_alert = ''
         self.call_blink_on = False
         self.answer_blink_on = False
         self.call_action_pending = False
         self.setObjectName('DeviceCard')
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.card_shadow = QGraphicsDropShadowEffect(self)
+        self.card_shadow.setBlurRadius(0)
+        self.card_shadow.setOffset(0, 0)
+        self.card_shadow.setColor(QColor(0, 0, 0, 0))
+        self.setGraphicsEffect(self.card_shadow)
+        self.hover_progress = 0.0
+        self.hover_animation = QVariantAnimation(self)
+        self.hover_animation.setDuration(190)
+        self.hover_animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self.hover_animation.valueChanged.connect(self.set_hover_progress)
         self.sweep = QVariantAnimation(self)
         self.sweep.setDuration(9000)
         self.sweep.setLoopCount(-1)
@@ -416,10 +576,8 @@ class DeviceCard(QFrame):
         content_layout.addLayout(top)
         self.device_metrics.setMinimumHeight(18)
         content_layout.addWidget(self.device_metrics)
-        self.info = QLabel()
+        self.info = VerticalInfoRoll()
         self.info.setObjectName('Muted')
-        self.info.setWordWrap(True)
-        self.info.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         content_layout.addWidget(self.info)
         modes = QHBoxLayout()
         modes.setContentsMargins(0, 0, 0, 0)
@@ -540,6 +698,37 @@ class DeviceCard(QFrame):
         area.addRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 13, 13)
         painter.fillPath(area, gradient)
 
+    def set_hover_progress(self, value):
+        self.hover_progress = float(value)
+        if self.property('deviceOnline') is True:
+            scheme = self.parent_app.glass_style
+            accent = QColor(GLASS_STYLES[scheme][1][0])
+            accent.setAlpha(int(115 * self.hover_progress))
+            self.card_shadow.setColor(accent)
+            self.card_shadow.setBlurRadius(18 * self.hover_progress)
+            self.card_shadow.setOffset(0, 5 * self.hover_progress)
+        else:
+            self.card_shadow.setColor(QColor(0, 0, 0, 0))
+            self.card_shadow.setBlurRadius(0)
+            self.card_shadow.setOffset(0, 0)
+
+    def animate_hover(self, enabled):
+        if self.property('deviceOnline') is not True:
+            return
+        target = 1.0 if enabled else 0.0
+        self.hover_animation.stop()
+        self.hover_animation.setStartValue(self.hover_progress)
+        self.hover_animation.setEndValue(target)
+        self.hover_animation.start()
+
+    def enterEvent(self, event):
+        self.animate_hover(True)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self.animate_hover(False)
+        super().leaveEvent(event)
+
     def select_mode(self, wifi):
         self.is_wifi = wifi
         self.render()
@@ -555,10 +744,16 @@ class DeviceCard(QFrame):
                 self.sweep.start()
                 self.name_breath.start()
                 self.set_name_color(self.name_breath.currentValue())
+                self.card_shadow.setColor(QColor(0, 0, 0, 0))
+                if self.underMouse():
+                    self.animate_hover(True)
             else:
                 self.sweep.stop()
                 self.name_breath.stop()
                 self.name_label.setStyleSheet('')
+                self.hover_animation.stop()
+                self.hover_progress = 0.0
+                self.set_hover_progress(0.0)
             style = self.style()
             style.unpolish(self)
             style.polish(self)
@@ -587,13 +782,18 @@ class DeviceCard(QFrame):
                 f"color: {'#F4FFF9' if online else t['muted']}; background: {background}; "
                 f"border-radius: 9px; padding: 3px 10px 3px {left_padding}px;"
             )
-        parts = []
-        if usb:
-            parts.append('USB · ' + usb)
-        if wifi:
-            parts.append('Wi-Fi · ' + wifi)
-        self.info.setText('   |   '.join(parts) if parts else '连接 USB 并开启调试，等待设备归队')
-        self.info.setToolTip(self.info.text())
+        active_id = wifi if self.is_wifi and wifi else usb or wifi
+        if online and active_id:
+            connection = 'Wi-Fi' if self.is_wifi and wifi else 'USB' if usb else 'Wi-Fi'
+            details = [f'当前连接：{connection}']
+            if self.android_version:
+                details.append(f'Android {self.android_version}')
+            else:
+                details.append('正在读取 Android 版本…')
+            self.info.set_messages(details)
+        else:
+            self.android_version = ''
+            self.info.set_messages(['连接 USB 并开启调试，等待设备归队'])
         self.usb.setChecked(not self.is_wifi)
         self.wifi.setChecked(self.is_wifi)
         self.usb.setEnabled(online)
@@ -715,6 +915,10 @@ class DeviceCard(QFrame):
         self.render()
 
     def set_device_metrics(self, metrics):
+        version = metrics.get('android_version')
+        if version and version != self.android_version:
+            self.android_version = version
+            self.render()
         battery = metrics.get('battery')
         temperature = metrics.get('temperature')
         parts = []
@@ -768,7 +972,7 @@ class RabbitWindowMixin:
         title.setObjectName('Title')
         subtitle = QLabel('手机设备控制台')
         subtitle.setObjectName('Muted')
-        version = QLabel('V2.8')
+        version = QLabel('V2.82')
         version.setObjectName('HeaderVersion')
         for label in (title, subtitle, version):
             names.addWidget(label, alignment=Qt.AlignmentFlag.AlignVCenter)

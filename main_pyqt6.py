@@ -17,6 +17,7 @@ import shutil
 import stat
 import zipfile
 import xml.etree.ElementTree as ET
+from decimal import Decimal, InvalidOperation
 from datetime import datetime
 
 import json
@@ -96,10 +97,12 @@ UPDATE_PLATFORM = "windows-x64"
 
 
 def numeric_version(value):
-    if not isinstance(value, str) or not re.fullmatch(r"\d+(?:\.\d+){1,3}", value):
-        raise ValueError("升级清单中的版本号格式无效。")
-    parts = tuple(int(part) for part in value.split("."))
-    return parts + (0,) * (4 - len(parts))
+    if not isinstance(value, str) or not re.fullmatch(r"\d+\.\d+", value):
+        raise ValueError("升级清单版本号应为两段数字，例如 2.82。")
+    try:
+        return Decimal(value)
+    except InvalidOperation as exc:
+        raise ValueError("升级清单中的版本号格式无效。") from exc
 
 
 class NasUpdateCheckWorker(QThread):
@@ -160,6 +163,7 @@ class NasUpdateCheckWorker(QThread):
 
 class NasPackageDownloadWorker(QThread):
     progress = pyqtSignal(int)
+    status = pyqtSignal(str)
     downloaded = pyqtSignal(str)
     failed = pyqtSignal(str)
 
@@ -188,8 +192,10 @@ class NasPackageDownloadWorker(QThread):
                     self.progress.emit(min(100, int(copied * 100 / self.manifest["size_bytes"])))
             if copied != self.manifest["size_bytes"]:
                 raise ValueError("下载包大小不完整。")
+            self.status.emit("下载完成，正在校验 SHA-256…")
             if digest.hexdigest().lower() != self.manifest["sha256"]:
                 raise ValueError("SHA-256 校验失败，已拒绝安装。")
+            self.status.emit("SHA-256 校验通过，正在准备安装…")
             self.downloaded.emit(str(target))
         except Exception as exc:
             if target and target.exists():
@@ -389,7 +395,13 @@ class DeviceMetricsWorker(QThread):
             if result.returncode != 0:
                 return ""
             return (result.stdout + result.stderr).decode("utf-8", errors="replace")
-        metrics = {"battery": None, "temperature": None}
+        metrics = {"battery": None, "temperature": None, "android_version": None}
+        try:
+            version = adb("getprop", "ro.build.version.release")
+            if version:
+                metrics["android_version"] = version.strip().splitlines()[0]
+        except Exception:
+            pass
         try:
             output = adb("dumpsys", "battery")
             level = re.search(r"(?m)^\s*level:\s*(\d+)", output)
@@ -483,6 +495,9 @@ class NotificationWorker(QThread):
             if not package:
                 continue
             package_name = package.group(1)
+            # MTP file-access status is a persistent system message, not an alert.
+            if package_name == 'com.android.mtp':
+                continue
             extras = block.split("extras={", 1)[1].split("publicNotification=", 1)[0] if "extras={" in block else block
             title = re.search(r"android\.title=String \((.*)\)", extras)
             text = re.search(r"android\.(?:text|bigText)=String \((.*)\)", extras)
@@ -654,23 +669,19 @@ class PhoneControlApp(RabbitWindowMixin, QWidget):
                 f"当前版本 V{APP_VERSION} 已是最新版本。"
             )
             return
-        notes = result.get("release_notes") or ["本次版本包含改进和问题修复。"]
-        notes_text = "\n".join(f"• {note}" for note in notes)
-        size_mb = result["size_bytes"] / (1024 * 1024)
-        answer = QMessageBox.question(
-            self, "发现新版本",
-            f"当前版本：V{APP_VERSION}\n最新版本：V{result['version']}\n"
-            f"下载大小：{size_mb:.1f} MB\n\n{notes_text}\n\n现在下载并安装吗？",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.Yes,
-        )
-        if answer == QMessageBox.StandardButton.Yes:
-            self.download_nas_update(result)
+        self.download_nas_update(result)
 
     def download_nas_update(self, manifest):
         self.btn_update.setEnabled(False)
         self.btn_update.setText("下载中…")
-        self.update_progress = QProgressDialog("正在从 NAS 下载更新包…", None, 0, 100, self)
+        notes = manifest.get("release_notes") or ["本次版本包含改进和问题修复。"]
+        notes_text = "\n".join(f"• {note}" for note in notes)
+        size_mb = manifest["size_bytes"] / (1024 * 1024)
+        self.update_progress = QProgressDialog(
+            f"发现 V{manifest['version']}，将自动下载并安装。\n"
+            f"下载大小：{size_mb:.1f} MB\n\n更新内容：\n{notes_text}\n\n正在下载…",
+            None, 0, 100, self,
+        )
         self.update_progress.setWindowTitle("在线升级")
         self.update_progress.setWindowModality(Qt.WindowModality.WindowModal)
         self.update_progress.setAutoClose(False)
@@ -678,6 +689,7 @@ class PhoneControlApp(RabbitWindowMixin, QWidget):
         self.update_progress.show()
         self.update_download_worker = NasPackageDownloadWorker(manifest)
         self.update_download_worker.progress.connect(self.update_progress.setValue)
+        self.update_download_worker.status.connect(self.update_progress.setLabelText)
         self.update_download_worker.downloaded.connect(
             lambda package: self.install_nas_update(package, manifest["entry_point"])
         )
@@ -733,8 +745,16 @@ class PhoneControlApp(RabbitWindowMixin, QWidget):
                 "-OldEntryPoint", Path(sys.executable).name,
                 "-DownloadedPackage", str(package_path),
             ]
-            flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
-            subprocess.Popen(arguments, close_fds=True, creationflags=flags)
+            # DETACHED_PROCESS can leave PowerShell alive without executing the
+            # helper from a GUI-launched frozen app. CREATE_NO_WINDOW keeps it
+            # hidden while allowing the update script to run.
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            # Keep the helper's working directory outside the install tree;
+            # otherwise Windows may hold the directory open while it is swapped.
+            subprocess.Popen(
+                arguments, close_fds=True, creationflags=flags,
+                cwd=tempfile.gettempdir(),
+            )
             self.btn_update.setText("正在安装…")
             QApplication.quit()
         except Exception as exc:
@@ -832,12 +852,14 @@ class PhoneControlApp(RabbitWindowMixin, QWidget):
                 self.device_list_layout.removeWidget(widget)
                 widget.deleteLater()
 
+        newly_connected = False
         for idx, name in enumerate(visible_names):
             data = grouped_devices[name]
             if name in existing_widgets:
                 was_online = existing_widgets[name].data.get('status') == 'online'
                 is_online = data.get('status') == 'online'
                 if is_online and not was_online:
+                    newly_connected = True
                     self._seen_notification_devices.discard(name)
                     self._notification_connected_at[name] = int(time.time() * 1000)
                 elif not is_online:
@@ -847,27 +869,30 @@ class PhoneControlApp(RabbitWindowMixin, QWidget):
             else:
                 card = DeviceCard(name, data, self)
                 if data.get('status') == 'online':
+                    newly_connected = True
                     self._notification_connected_at[name] = int(time.time() * 1000)
             self.device_list_layout.removeWidget(card)
             row, column = divmod(idx, 2)
             self.device_list_layout.addWidget(card, row * 2, column * 2)
 
         card_rows = (len(visible_names) + 1) // 2
-        for row in range(card_rows):
-            row_start = row * 2
-            if row * 2 + 1 < len(visible_names):
-                divider = QFrame(self.scroll_content)
-                divider.setObjectName("DeviceCardSeparator")
-                divider.setFixedWidth(1)
-                self.device_list_layout.addWidget(divider, row_start, 1, 1, 1)
-            if row + 1 < card_rows:
-                divider = QFrame(self.scroll_content)
-                divider.setObjectName("DeviceCardSeparator")
-                divider.setFixedHeight(1)
-                self.device_list_layout.addWidget(divider, row_start + 1, 0, 1, 3)
+        for row in range(card_rows - 1):
+            divider = QFrame(self.scroll_content)
+            divider.setObjectName("DeviceCardSeparator")
+            divider.setFixedHeight(2)
+            self.device_list_layout.addWidget(divider, row * 2 + 1, 0, 1, 3)
+
+        if visible_names:
+            # One continuous center rule deliberately crosses every horizontal rule.
+            divider = QFrame(self.scroll_content)
+            divider.setObjectName("DeviceCardSeparator")
+            divider.setFixedWidth(2)
+            self.device_list_layout.addWidget(divider, 0, 1, max(1, card_rows * 2 - 1), 1)
 
         online = sum(grouped_devices[name]['status'] == 'online' for name in visible_names)
         self.set_device_counts(len(visible_names), online)
+        if newly_connected:
+            QTimer.singleShot(0, self.check_device_metrics)
 
     def check_calls(self):
         if hasattr(self, 'call_monitor_worker') and self.call_monitor_worker.isRunning():

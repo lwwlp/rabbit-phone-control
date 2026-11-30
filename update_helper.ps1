@@ -17,6 +17,12 @@ $parent = Split-Path -Parent $InstallDir
 $backup = Join-Path $parent ((Split-Path -Leaf $InstallDir) + '.rollback-' + [guid]::NewGuid().ToString('N'))
 $oldEntryName = [IO.Path]::GetFileName($OldEntryPoint)
 $newEntryName = [IO.Path]::GetFileName($NewEntryPoint)
+$legacyEntryNames = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+[void]$legacyEntryNames.Add($oldEntryName)
+if (Test-Path -LiteralPath $InstallDir -PathType Container) {
+    Get-ChildItem -LiteralPath $InstallDir -File -Filter '手机控制专家*.exe' |
+        ForEach-Object { [void]$legacyEntryNames.Add($_.Name) }
+}
 $movedOld = $false
 $movedNew = $false
 
@@ -48,9 +54,12 @@ try {
     $movedNew = $true
 
     $installedExe = Join-Path $InstallDir $NewEntryPoint
-    $legacyExe = Join-Path $InstallDir $oldEntryName
-    if ($legacyExe -ne $installedExe -and -not (Test-Path -LiteralPath $legacyExe)) {
-        Copy-Item -LiteralPath $installedExe -Destination $legacyExe
+    # Refresh every prior version-named executable alias so old shortcuts keep
+    # launching the newest build after repeated in-place updates.
+    foreach ($legacyName in $legacyEntryNames) {
+        if ($legacyName -ne $newEntryName) {
+            Copy-Item -LiteralPath $installedExe -Destination (Join-Path $InstallDir $legacyName) -Force
+        }
     }
 
     Write-UpdateLog 'Starting the new application.'

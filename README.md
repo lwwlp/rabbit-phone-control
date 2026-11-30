@@ -1,16 +1,18 @@
 <div align="center">
   <img src="assets/screenshots/v2.7-cover.png" alt="兔司令手机设备控制台界面预览" width="588">
   <p><strong>多台手机，一屏掌控</strong><br>通过 USB 或 Wi-Fi 集中查看和管理 Android 设备。</p>
-  <p><a href="https://github.com/lwwlp/rabbit-phone-control/releases/tag/v2.8">下载 V2.8 Windows 版</a></p>
+  <p><a href="https://github.com/lwwlp/rabbit-phone-control/releases/tag/v2.82">下载 V2.82 Windows 版</a></p>
 </div>
 
 # 兔司令 · 手机设备控制台
 
-当前版本：V2.8
+当前版本：V2.82
 
 ## 功能
 
 - USB / Wi-Fi 设备管理、连接状态与来电提醒。
+- 五幅宣传横幅，新增月夜长城主题；设备卡片交替显示连接方式与 Android 版本。
+- 一键 NAS 在线升级，更新助手随包分发，并保留旧快捷方式入口、设置和通知历史。
 - 双列设备卡片及主题协调的卡片分隔线。
 - 手动维护设备别名，支持 JSON 导入和导出。
 - 三套玻璃主题；主题和别名写入程序目录的 `config.json`。
@@ -41,10 +43,10 @@ python main_pyqt6.py
 ## 打包
 
 ```powershell
-python -m PyInstaller --noconfirm "手机控制专家2.8.spec"
-Copy-Item config.default.json dist\手机控制专家2.8\config.json
+python -m PyInstaller --noconfirm "手机控制专家2.82.spec"
+Copy-Item config.default.json dist\手机控制专家2.82\config.json
 ```
 
-将 `dist/手机控制专家2.8/` 整个目录一起分发，不要只复制 exe。随包的 scrcpy、ADB、DLL 和资源位于 `_internal` 目录中。
+将 `dist/手机控制专家2.82/` 整个目录一起分发，不要只复制 exe。随包的 scrcpy、ADB、DLL 和资源位于 `_internal` 目录中。
 
 更多细节见 [使用说明](使用说明.md)、[更新记录](更新文档.md) 和 [未来展望](未来展望.md)。
