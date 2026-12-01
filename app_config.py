@@ -16,7 +16,7 @@ APP_DIR = (
     else Path(__file__).resolve().parent
 )
 CONFIG_FILE = APP_DIR / "config.json"
-APP_VERSION = "2.82"
+APP_VERSION = "2.84"
 _ALLOWED_GLASS_STYLES = {"liquid", "aurora", "frost"}
 _FALLBACK_DEFAULTS = {
     "schema_version": 1,

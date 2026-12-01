@@ -98,7 +98,7 @@ UPDATE_PLATFORM = "windows-x64"
 
 def numeric_version(value):
     if not isinstance(value, str) or not re.fullmatch(r"\d+\.\d+", value):
-        raise ValueError("升级清单版本号应为两段数字，例如 2.82。")
+        raise ValueError("升级清单版本号应为两段数字，例如 2.84。")
     try:
         return Decimal(value)
     except InvalidOperation as exc:

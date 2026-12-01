@@ -162,18 +162,35 @@ class BannerCarousel(QWidget):
         target.moveCenter(frame.center())
         painter.drawPixmap(target, pixmap, source)
         page = self.images[index][0]
-        # Each artwork places its original subtitle and badges at a different height.
+        # Each artwork keeps its own panel placement, while the copy follows
+        # the feature and scene represented by that banner. All source artwork
+        # has baked-in copy at the upper left, so the opaque panel starts above
+        # it and replaces that copy with the app's localized, scene-specific text.
         left, top, right, bottom = {
-            1: (0.043, 0.41, 0.462, 0.73),
-            2: (0.038, 0.365, 0.463, 0.625),
-            3: (0.034, 0.36, 0.462, 0.615),
-            4: (0.059, 0.40, 0.478, 0.665),
-            5: (0.045, 0.22, 0.485, 0.78),
+            1: (0.043, 0.16, 0.462, 0.70),
+            2: (0.038, 0.16, 0.463, 0.70),
+            3: (0.034, 0.16, 0.462, 0.70),
+            4: (0.059, 0.16, 0.478, 0.70),
+            5: (0.045, 0.16, 0.485, 0.70),
         }[page]
-        headline = '兔司令 · 月下长城' if page == 5 else None
-        self.draw_banner_copy(painter, target, left, top, right, bottom, headline)
+        copy = {
+            1: ('兔司令的夜间工作台', '多台设备，轻松掌控', 'USB 与 Wi-Fi 连接，状态一目了然'),
+            2: ('雪夜设备巡检', '设备状态，随时掌握', '电量、温度与 Android 版本清楚呈现'),
+            3: ('极地来电提醒', '冰雪极光中，也不漏接重要来电', '微信来电及时提醒，接听与拒绝一键操作'),
+            4: ('玛雅古迹夜游', '多台手机，尽在掌握', '查看连接状态，快速完成常用操作'),
+            5: ('月下长城', '新版本，轻松更新', '从 NAS 获取更新，保留个人配置与快捷方式'),
+        }[page]
+        subtitle_colors = {
+            1: ('#76E8FF', '#F7FCFF', '#FF91D2'),
+            2: ('#8DEAFF', '#FFFFFF', '#83BFFF'),
+            3: ('#67FFD0', '#FFF2A0', '#FF83D7'),
+            4: ('#FFD36F', '#FFF9D4', '#71EBD0'),
+            5: ('#FFAD66', '#FFF1AA', '#E892FF'),
+        }[page]
+        sizes = (20, 15, 12) if page == 5 else (18, 14, 11)
+        self.draw_banner_copy(painter, target, left, top, right, bottom, copy, sizes, subtitle_colors)
 
-    def draw_banner_copy(self, painter, target, left, top, right, bottom, headline=None):
+    def draw_banner_copy(self, painter, target, left, top, right, bottom, copy, sizes, subtitle_colors):
         panel = QRectF(
             target.x() + left * target.width(),
             target.y() + top * target.height(),
@@ -188,34 +205,40 @@ class BannerCarousel(QWidget):
         font.setBold(True)
         text_x = panel.x() + 5
         text_width = panel.width() - 10
-        if headline:
-            row_heights = (0.34, 0.31, 0.35)
-            row_specs = (
-                (headline, 19, '#F3F8FF'),
-                ('多台手机，一屏掌控', 15, '#F3F8FF'),
-                ('USB 直连 · Wi-Fi 无线 · 来电即时提醒', 12, '#A9E9FF'),
-            )
-            y = panel.y()
-            rows = []
-            for height, (text, size, color) in zip(row_heights, row_specs):
-                row_height = panel.height() * height
-                rows.append((QRectF(text_x, y, text_width, row_height), text, size, color))
-                y += row_height
-        else:
-            first = QRectF(text_x, panel.y(), text_width, panel.height() * 0.53)
-            second = QRectF(first.x(), first.bottom(), first.width(), panel.height() * 0.47)
-            rows = (
-                (first, '连接状态与来电提醒，一目了然', 15, '#F3F8FF'),
-                (second, 'USB 直连 · Wi-Fi 无线 · 来电即时提醒', 13, '#A9E9FF'),
-            )
-        for line, text, size, color in rows:
+        row_heights = (0.34, 0.32, 0.34)
+        row_colors = ('#F3F8FF', '#FFFFFF', '#A9E9FF')
+        rows = []
+        y = panel.y()
+        for height, text, size, color in zip(row_heights, copy, sizes, row_colors):
+            row_height = panel.height() * height
+            rows.append((QRectF(text_x, y, text_width, row_height), text, size, color))
+            y += row_height
+        for row_index, (line, text, size, color) in enumerate(rows):
             font.setPixelSize(size)
             text_width = QFontMetricsF(font).horizontalAdvance(text)
             if text_width > line.width():
                 font.setPixelSize(max(1, int(size * line.width() / text_width)))
             painter.setFont(font)
-            painter.setPen(QColor(color))
-            painter.drawText(line, Qt.AlignmentFlag.AlignCenter, text)
+            if row_index == 1:
+                metrics = QFontMetricsF(font)
+                baseline = line.center().y() + (metrics.ascent() - metrics.descent()) / 2
+                path = QPainterPath()
+                path.addText(line.center().x() - metrics.horizontalAdvance(text) / 2,
+                             baseline, font, text)
+                bounds = path.boundingRect()
+                gradient = QLinearGradient(bounds.left(), bounds.top(), bounds.right(), bounds.bottom())
+                gradient.setColorAt(0, QColor(subtitle_colors[0]))
+                gradient.setColorAt(0.5, QColor(subtitle_colors[1]))
+                gradient.setColorAt(1, QColor(subtitle_colors[2]))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.setPen(QPen(QColor('#071426'), 1.5))
+                painter.drawPath(path)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(gradient)
+                painter.drawPath(path)
+            else:
+                painter.setPen(QColor(color))
+                painter.drawText(line, Qt.AlignmentFlag.AlignCenter, text)
         painter.restore()
 
 
@@ -613,11 +636,6 @@ class DeviceCard(QFrame):
         self.btn_answer = PremiumButton('\u63a5\u542c', is_primary=True)
         self.btn_answer.setMinimumWidth(0)
         self.btn_answer.clicked.connect(lambda: self.handle_call('answer'))
-        self.btn_answer_glow = QGraphicsDropShadowEffect(self.btn_answer)
-        self.btn_answer_glow.setOffset(0, 0)
-        self.btn_answer_glow.setColor(QColor('#FF4058'))
-        self.btn_answer_glow.setBlurRadius(0)
-        self.btn_answer.setGraphicsEffect(self.btn_answer_glow)
         self.answer_blink_timer = QTimer(self)
         self.answer_blink_timer.setInterval(250)
         self.answer_blink_timer.timeout.connect(self.toggle_answer_blink)
@@ -738,6 +756,12 @@ class DeviceCard(QFrame):
 
     def render(self):
         online = self.data['status'] == 'online'
+        # Incoming-call details and answer/decline controls add a second row.
+        # Reserve that extra vertical space so the buttons are not clipped by
+        # the card's normal-state minimum height in the two-column grid.
+        call_card_height = 230 if self.call_alert else 190
+        if self.minimumHeight() != call_card_height:
+            self.setMinimumHeight(call_card_height)
         if self.property('deviceOnline') != online:
             self.setProperty('deviceOnline', online)
             if online:
@@ -846,12 +870,6 @@ class DeviceCard(QFrame):
             style.unpolish(self.btn_answer)
             style.polish(self.btn_answer)
             self.btn_answer.update()
-        if incoming_call and not self.call_action_pending:
-            self.btn_answer_glow.setColor(QColor('#FFD078' if blink else '#FF4058'))
-            self.btn_answer_glow.setBlurRadius(25 if blink else 11)
-        else:
-            self.btn_answer_glow.setBlurRadius(0)
-
     def toggle_answer_blink(self):
         if not self.call_alert or self.call_alert.endswith('_active') or self.call_action_pending:
             return
@@ -972,7 +990,7 @@ class RabbitWindowMixin:
         title.setObjectName('Title')
         subtitle = QLabel('手机设备控制台')
         subtitle.setObjectName('Muted')
-        version = QLabel('V2.82')
+        version = QLabel('V2.84')
         version.setObjectName('HeaderVersion')
         for label in (title, subtitle, version):
             names.addWidget(label, alignment=Qt.AlignmentFlag.AlignVCenter)
