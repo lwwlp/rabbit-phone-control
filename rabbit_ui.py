@@ -2,7 +2,8 @@
 import os
 import sys
 from PyQt6.QtCore import Qt, QEasingCurve, QPointF, QRectF, QSize, QTimer, QVariantAnimation
-from PyQt6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPainterPath, QPen, QPixmap, QIcon
+from PyQt6.QtGui import (QColor, QFont, QFontMetricsF, QPainter, QPainterPath,
+                         QPen, QPixmap, QIcon, QTransform)
 from PyQt6.QtWidgets import (QWidget, QFrame, QLabel, QPushButton, QVBoxLayout,
                              QHBoxLayout, QGridLayout, QScrollArea, QMenu, QSizePolicy,
                              QGraphicsDropShadowEffect)
@@ -157,88 +158,69 @@ class BannerCarousel(QWidget):
     def draw_banner(self, painter, frame, index):
         pixmap = self.images[index][1]
         source = QRectF(pixmap.rect())
-        scale = min(frame.width() / source.width(), frame.height() / source.height())
+        # Fill the carousel frame edge to edge; the new panoramic artwork is
+        # intentionally wider than the viewport, so crop only its outer edges.
+        scale = max(frame.width() / source.width(), frame.height() / source.height())
         target = QRectF(0, 0, source.width() * scale, source.height() * scale)
         target.moveCenter(frame.center())
         painter.drawPixmap(target, pixmap, source)
         page = self.images[index][0]
-        # Each artwork keeps its own panel placement, while the copy follows
-        # the feature and scene represented by that banner. All source artwork
-        # has baked-in copy at the upper left, so the opaque panel starts above
-        # it and replaces that copy with the app's localized, scene-specific text.
-        left, top, right, bottom = {
-            1: (0.043, 0.16, 0.462, 0.70),
-            2: (0.038, 0.16, 0.463, 0.70),
-            3: (0.034, 0.16, 0.462, 0.70),
-            4: (0.059, 0.16, 0.478, 0.70),
-            5: (0.045, 0.16, 0.485, 0.70),
-        }[page]
         copy = {
-            1: ('兔司令的夜间工作台', '多台设备，轻松掌控', 'USB 与 Wi-Fi 连接，状态一目了然'),
-            2: ('雪夜设备巡检', '设备状态，随时掌握', '电量、温度与 Android 版本清楚呈现'),
-            3: ('极地来电提醒', '冰雪极光中，也不漏接重要来电', '微信来电及时提醒，接听与拒绝一键操作'),
-            4: ('玛雅古迹夜游', '多台手机，尽在掌握', '查看连接状态，快速完成常用操作'),
-            5: ('月下长城', '新版本，轻松更新', '从 NAS 获取更新，保留个人配置与快捷方式'),
+            1: ('多台手机，一屏掌控', '设备连接状态，实时查看', 'USB 直连 · Wi-Fi 无线 · 集中管理'),
+            2: ('城市巡检，连接不断', '连接与通知信息，及时掌握', '多台设备 · 一处查看 · 操作便捷'),
+            3: ('跨越星海，连接始终在线', '手机状态尽在控制台', 'USB 连接 · Wi-Fi 管理 · 实时监控'),
+            4: ('深海之下，状态清晰可见', '连接信息与通知，一屏掌握', '多设备管理 · 状态及时更新'),
+            5: ('夜色之中，设备尽在掌握', '连接、通知与设备状态集中查看', '让每一台设备都清晰可见'),
         }[page]
-        subtitle_colors = {
-            1: ('#76E8FF', '#F7FCFF', '#FF91D2'),
-            2: ('#8DEAFF', '#FFFFFF', '#83BFFF'),
-            3: ('#67FFD0', '#FFF2A0', '#FF83D7'),
-            4: ('#FFD36F', '#FFF9D4', '#71EBD0'),
-            5: ('#FFAD66', '#FFF1AA', '#E892FF'),
+        text_colors = {
+            1: (('#91F5FF', '#FFFFFF'), ('#E7F8FF', '#77DFFF'), ('#85EFFF', '#C6A7FF')),
+            2: (('#FFD47A', '#FFFFFF'), ('#FFF2E1', '#FFB8D8'), ('#7FEAFF', '#C6B5FF')),
+            3: (('#8DEBFF', '#FFFFFF'), ('#E2F7FF', '#88D8FF'), ('#72F4E2', '#A9B8FF')),
+            4: (('#70E5FF', '#FFFFFF'), ('#E8FCFF', '#8EE7D3'), ('#86F4DE', '#B3C8FF')),
+            5: (('#C6A4FF', '#FFFFFF'), ('#FFF0C4', '#FFC66E'), ('#FFB27F', '#E6A6FF')),
         }[page]
-        sizes = (20, 15, 12) if page == 5 else (18, 14, 11)
-        self.draw_banner_copy(painter, target, left, top, right, bottom, copy, sizes, subtitle_colors)
+        self.draw_banner_copy(painter, frame, copy, (20, 15, 12), text_colors)
 
-    def draw_banner_copy(self, painter, target, left, top, right, bottom, copy, sizes, subtitle_colors):
-        panel = QRectF(
-            target.x() + left * target.width(),
-            target.y() + top * target.height(),
-            (right - left) * target.width(),
-            (bottom - top) * target.height(),
-        )
+    def draw_banner_copy(self, painter, frame, copy, sizes, text_colors):
+        # Text sits directly over the artwork; a dark outline and soft offset
+        # shadow keep it readable without covering the scene with a panel.
+        text_area = QRectF(frame.x() + frame.width() * 0.045,
+                           frame.y() + frame.height() * 0.20,
+                           frame.width() * 0.51,
+                           frame.height() * 0.61)
         painter.save()
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor('#0A1932'))
-        painter.drawRoundedRect(panel, 6, 6)
         font = QFont('Microsoft YaHei UI')
         font.setBold(True)
-        text_x = panel.x() + 5
-        text_width = panel.width() - 10
-        row_heights = (0.34, 0.32, 0.34)
-        row_colors = ('#F3F8FF', '#FFFFFF', '#A9E9FF')
-        rows = []
-        y = panel.y()
-        for height, text, size, color in zip(row_heights, copy, sizes, row_colors):
-            row_height = panel.height() * height
-            rows.append((QRectF(text_x, y, text_width, row_height), text, size, color))
-            y += row_height
-        for row_index, (line, text, size, color) in enumerate(rows):
+        row_height = text_area.height() / 3
+        for row_index, (text, size, colors) in enumerate(zip(copy, sizes, text_colors)):
+            line = QRectF(text_area.x(), text_area.y() + row_index * row_height,
+                          text_area.width(), row_height)
             font.setPixelSize(size)
-            text_width = QFontMetricsF(font).horizontalAdvance(text)
-            if text_width > line.width():
-                font.setPixelSize(max(1, int(size * line.width() / text_width)))
-            painter.setFont(font)
-            if row_index == 1:
+            metrics = QFontMetricsF(font)
+            measured_width = metrics.horizontalAdvance(text)
+            if measured_width > line.width():
+                font.setPixelSize(max(1, int(size * line.width() / measured_width)))
                 metrics = QFontMetricsF(font)
-                baseline = line.center().y() + (metrics.ascent() - metrics.descent()) / 2
-                path = QPainterPath()
-                path.addText(line.center().x() - metrics.horizontalAdvance(text) / 2,
-                             baseline, font, text)
-                bounds = path.boundingRect()
-                gradient = QLinearGradient(bounds.left(), bounds.top(), bounds.right(), bounds.bottom())
-                gradient.setColorAt(0, QColor(subtitle_colors[0]))
-                gradient.setColorAt(0.5, QColor(subtitle_colors[1]))
-                gradient.setColorAt(1, QColor(subtitle_colors[2]))
-                painter.setBrush(Qt.BrushStyle.NoBrush)
-                painter.setPen(QPen(QColor('#071426'), 1.5))
-                painter.drawPath(path)
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(gradient)
-                painter.drawPath(path)
-            else:
-                painter.setPen(QColor(color))
-                painter.drawText(line, Qt.AlignmentFlag.AlignCenter, text)
+            painter.setFont(font)
+            baseline = line.center().y() + (metrics.ascent() - metrics.descent()) / 2
+            path = QPainterPath()
+            path.addText(line.x(), baseline, font, text)
+            bounds = path.boundingRect()
+            gradient = QLinearGradient(bounds.left(), bounds.top(), bounds.right(), bounds.bottom())
+            gradient.setColorAt(0, QColor(colors[0]))
+            gradient.setColorAt(1, QColor(colors[1]))
+            shadow = QTransform()
+            shadow.translate(1.2, 1.8)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(0, 4, 14, 210))
+            painter.drawPath(shadow.map(path))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(QColor('#071426'), 2.2, Qt.PenStyle.SolidLine,
+                                Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            painter.drawPath(path)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(gradient)
+            painter.drawPath(path)
         painter.restore()
 
 
@@ -990,7 +972,7 @@ class RabbitWindowMixin:
         title.setObjectName('Title')
         subtitle = QLabel('手机设备控制台')
         subtitle.setObjectName('Muted')
-        version = QLabel('V2.84')
+        version = QLabel('V2.86')
         version.setObjectName('HeaderVersion')
         for label in (title, subtitle, version):
             names.addWidget(label, alignment=Qt.AlignmentFlag.AlignVCenter)

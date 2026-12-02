@@ -98,7 +98,7 @@ UPDATE_PLATFORM = "windows-x64"
 
 def numeric_version(value):
     if not isinstance(value, str) or not re.fullmatch(r"\d+\.\d+", value):
-        raise ValueError("升级清单版本号应为两段数字，例如 2.84。")
+        raise ValueError("升级清单版本号应为两段数字，例如 2.85。")
     try:
         return Decimal(value)
     except InvalidOperation as exc:
@@ -941,7 +941,6 @@ class PhoneControlApp(RabbitWindowMixin, QWidget):
 
     def update_notifications(self, results):
         cards = {card.name: card for card in self.scroll_content.findChildren(DeviceCard)}
-        new_notification_arrived = False
         for device_name, notifications in results.items():
             for item in notifications:
                 item['device'] = device_name
@@ -957,8 +956,6 @@ class PhoneControlApp(RabbitWindowMixin, QWidget):
                     (item.get('when', '').isdigit() and int(item['when']) > connected_at)
                 }
                 self._seen_notification_devices.add(device_name)
-            if unseen:
-                new_notification_arrived = True
             existing = {item['key']: item for item in self._unread_notifications.get(device_name, [])}
             current_by_key = {item['key']: item for item in notifications}
             for key, old_item in existing.items():
@@ -984,8 +981,6 @@ class PhoneControlApp(RabbitWindowMixin, QWidget):
             self.notification_blink_timer.start()
         else:
             self.notification_blink_timer.stop()
-        if new_notification_arrived:
-            self.activate_window()
 
     def toggle_notification_blink(self):
         self.notification_blink_on = not getattr(self, 'notification_blink_on', False)

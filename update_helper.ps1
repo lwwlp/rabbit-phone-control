@@ -32,6 +32,22 @@ function Copy-TreeContents([string]$Source, [string]$Destination) {
     }
 }
 
+function Stop-InstalledAdb {
+    $adb = [IO.Path]::GetFullPath((Join-Path $InstallDir '_internal\scrcpy\adb.exe'))
+    $deadline = (Get-Date).AddSeconds(15)
+    do {
+        $running = @(Get-CimInstance Win32_Process -Filter "Name = 'adb.exe'" | Where-Object {
+            $_.ExecutablePath -and [string]::Equals($_.ExecutablePath, $adb, [StringComparison]::OrdinalIgnoreCase)
+        })
+        foreach ($item in $running) {
+            Write-UpdateLog ("Stopping installed ADB server PID " + $item.ProcessId)
+            Stop-Process -Id $item.ProcessId -Force -ErrorAction Stop
+        }
+        if ($running.Count) { Start-Sleep -Milliseconds 300 }
+    } while ($running.Count -and (Get-Date) -lt $deadline)
+    if ($running.Count) { throw 'The installed ADB process did not stop.' }
+}
+
 function Restore-TreeContents([string]$Backup, [string]$Destination, $OriginalFiles) {
     # Delete files introduced by the new build, then restore the saved files.
     Get-ChildItem -LiteralPath $Destination -File -Recurse -Force | ForEach-Object {
@@ -55,6 +71,7 @@ if (Test-Path -LiteralPath $InstallDir -PathType Container) {
 }
 $originalFiles = $null
 $updateStarted = $false
+$rollbackSucceeded = $false
 $newProcessId = $null
 
 try {
@@ -84,6 +101,8 @@ try {
     if (-not (Test-Path -LiteralPath $newExecutable -PathType Leaf)) {
         throw "The staged package does not contain $NewEntryPoint."
     }
+
+    Stop-InstalledAdb
 
     # Keep the install directory itself in place. Renaming it can fail when
     # Explorer or the launching terminal holds the directory as its current path.
@@ -122,7 +141,9 @@ catch {
                 Stop-Process -Force -ErrorAction SilentlyContinue
         }
         try {
+            Stop-InstalledAdb
             Restore-TreeContents -Backup $backup -Destination $InstallDir -OriginalFiles $originalFiles
+            $rollbackSucceeded = $true
             $oldExecutable = Join-Path $InstallDir $oldEntryName
             if (Test-Path -LiteralPath $oldExecutable) {
                 Start-Process -FilePath $oldExecutable -WorkingDirectory $InstallDir
@@ -133,16 +154,26 @@ catch {
             throw
         }
     }
-    if (Test-Path -LiteralPath $StagingDir) {
-        Remove-Item -LiteralPath $StagingDir -Recurse -Force
-    }
     throw
 }
 finally {
-    if (Test-Path -LiteralPath $DownloadedPackage) {
-        Remove-Item -LiteralPath $DownloadedPackage -Force
+    if (Test-Path -LiteralPath $StagingDir) {
+        try {
+            Remove-Item -LiteralPath $StagingDir -Recurse -Force -ErrorAction Stop
+            Write-UpdateLog 'Removed the staging folder.'
+        }
+        catch {
+            Write-UpdateLog ("Could not remove staging folder: " + $_.Exception.Message)
+        }
     }
-    if ((-not $updateStarted) -and (Test-Path -LiteralPath $backup)) {
-        Remove-Item -LiteralPath $backup -Recurse -Force
+    if (Test-Path -LiteralPath $DownloadedPackage) {
+        try { Remove-Item -LiteralPath $DownloadedPackage -Force -ErrorAction Stop } catch {
+            Write-UpdateLog ("Could not remove downloaded package: " + $_.Exception.Message)
+        }
+    }
+    if (((-not $updateStarted) -or $rollbackSucceeded) -and (Test-Path -LiteralPath $backup)) {
+        try { Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction Stop } catch {
+            Write-UpdateLog ("Could not remove rollback folder: " + $_.Exception.Message)
+        }
     }
 }
