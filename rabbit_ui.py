@@ -47,8 +47,8 @@ class BannerCarousel(QWidget):
     def __init__(self, parent):
         super().__init__(parent)
         names = (
-            'night-workbench.png', 'banner-snow.png', 'banner-aurora.png',
-            'banner-maya.png', 'banner-great-wall.png',
+            'banner-deep-sea.png', 'banner-bamboo.png', 'banner-forge.png',
+            'banner-library.png', 'banner-oasis.png',
         )
         self.images = [(page, pixmap) for page, name in enumerate(names, 1)
                        if not (pixmap := QPixmap(asset(name))).isNull()]
@@ -166,18 +166,18 @@ class BannerCarousel(QWidget):
         painter.drawPixmap(target, pixmap, source)
         page = self.images[index][0]
         copy = {
-            1: ('多台手机，一屏掌控', '设备连接状态，实时查看', 'USB 直连 · Wi-Fi 无线 · 集中管理'),
-            2: ('城市巡检，连接不断', '连接与通知信息，及时掌握', '多台设备 · 一处查看 · 操作便捷'),
-            3: ('跨越星海，连接始终在线', '手机状态尽在控制台', 'USB 连接 · Wi-Fi 管理 · 实时监控'),
-            4: ('深海之下，状态清晰可见', '连接信息与通知，一屏掌握', '多设备管理 · 状态及时更新'),
-            5: ('夜色之中，设备尽在掌握', '连接、通知与设备状态集中查看', '让每一台设备都清晰可见'),
+            1: ('深海巡航，连接尽在掌握', '设备状态，实时查看', 'USB 直连 · Wi-Fi 无线'),
+            2: ('竹影随行，消息不曾遗漏', '微信短信，及时查看', '通知提醒 · 多机管理'),
+            3: ('连接如火，操作随心', '投屏控制，一键开启', '设备连接 · 操作便捷'),
+            4: ('万千讯息，一屏尽览', '通知历史，随时查阅', '微信短信 · 集中查看'),
+            5: ('沙海远行，连接一路相随', '多台设备，一处掌控', '连接状态 · 实时掌握'),
         }[page]
         text_colors = {
-            1: (('#91F5FF', '#FFFFFF'), ('#E7F8FF', '#77DFFF'), ('#85EFFF', '#C6A7FF')),
-            2: (('#FFD47A', '#FFFFFF'), ('#FFF2E1', '#FFB8D8'), ('#7FEAFF', '#C6B5FF')),
-            3: (('#8DEBFF', '#FFFFFF'), ('#E2F7FF', '#88D8FF'), ('#72F4E2', '#A9B8FF')),
-            4: (('#70E5FF', '#FFFFFF'), ('#E8FCFF', '#8EE7D3'), ('#86F4DE', '#B3C8FF')),
-            5: (('#C6A4FF', '#FFFFFF'), ('#FFF0C4', '#FFC66E'), ('#FFB27F', '#E6A6FF')),
+            1: (('#70F4FF', '#FFFFFF'), ('#D8FFFF', '#69D8FF'), ('#FFBD83', '#78EFFF')),
+            2: (('#A5FFD6', '#FFF1A8'), ('#E5FFDC', '#73E7BC'), ('#FFDB84', '#9CF5D4')),
+            3: (('#FFAD69', '#FFF0BD'), ('#FFE8D1', '#FF8C68'), ('#FFD677', '#FF9A7A')),
+            4: (('#D7ADFF', '#FFFFFF'), ('#EDE1FF', '#BDA0FF'), ('#FFCE81', '#BCA6FF')),
+            5: (('#FFD78B', '#FFFFFF'), ('#FFF1CC', '#79E9E1'), ('#7DE6EF', '#FFD185')),
         }[page]
         self.draw_banner_copy(painter, frame, copy, (20, 15, 12), text_colors)
 
@@ -664,16 +664,22 @@ class DeviceCard(QFrame):
             'border-radius: 8px; font-size: 10px; font-weight: 700; padding: 0px;'
         )
         self.notification_count_badge.hide()
-        self.btn_clean = PremiumButton('清\n理\n后\n台')
-        self.btn_clean.setFixedSize(50, 112)
+        self.btn_clean = PremiumButton('清理\n后台')
+        self.btn_clean.setFixedSize(50, 56)
         self.btn_clean.setToolTip('清理手机后台应用')
         self.btn_clean.setProperty('glassRole', 'clean')
+        self.btn_assistant = PremiumButton('唤醒\n助手')
+        self.btn_assistant.setFixedSize(50, 48)
+        self.btn_assistant.setToolTip('通过 ADB 唤醒手机默认助手')
+        self.btn_assistant.setProperty('glassRole', 'assistant')
         rail_layout.addWidget(self.btn_notifications)
         rail_layout.addWidget(self.btn_clean)
+        rail_layout.addWidget(self.btn_assistant)
         layout.addWidget(rail)
         self.usb.clicked.connect(lambda: self.select_mode(False))
         self.wifi.clicked.connect(lambda: self.select_mode(True))
         self.btn_clean.clicked.connect(self.clean_selected)
+        self.btn_assistant.clicked.connect(self.assistant_selected)
         self.btn_open.clicked.connect(self.open_selected)
         self.is_wifi = bool(data.get('wifi') and not data.get('usb'))
         self.render()
@@ -806,6 +812,7 @@ class DeviceCard(QFrame):
         self.wifi.setEnabled(online)
         available = bool(wifi or usb) if self.is_wifi else bool(usb)
         self.btn_clean.setEnabled(online and bool(wifi or usb))
+        self.btn_assistant.setEnabled(online and bool(wifi or usb))
         self.btn_open.setEnabled(online and available)
         if not online:
             text = '设备离线'
@@ -891,8 +898,14 @@ class DeviceCard(QFrame):
         elif self.data.get('wifi'):
             target_id = self.data['wifi']
         if target_id and hasattr(self.parent_app, 'clean_background'):
-            self.btn_clean.set_loading(True, '清\n理\n中\n…')
+            self.btn_clean.set_loading(True, '清理\n中…')
             self.parent_app.clean_background(target_id, callback=lambda: self.btn_clean.set_loading(False))
+
+    def assistant_selected(self):
+        target_id = (self.data.get('wifi') if self.is_wifi else self.data.get('usb'))
+        target_id = target_id or self.data.get('usb') or self.data.get('wifi')
+        if target_id:
+            self.parent_app.wake_assistant(target_id)
 
     def open_selected(self):
         if self.is_wifi:
@@ -972,7 +985,7 @@ class RabbitWindowMixin:
         title.setObjectName('Title')
         subtitle = QLabel('手机设备控制台')
         subtitle.setObjectName('Muted')
-        version = QLabel('V2.86')
+        version = QLabel('V2.87')
         version.setObjectName('HeaderVersion')
         for label in (title, subtitle, version):
             names.addWidget(label, alignment=Qt.AlignmentFlag.AlignVCenter)
@@ -1095,7 +1108,7 @@ class RabbitWindowMixin:
             f"rgba({separator.red()}, {separator.green()}, "
             f"{separator.blue()}, {separator.alpha()})"
         )
-        device_controls = dict(usb='#29B9FF', wifi='#CB8AFF', clean='#FFD43B', open='#687BFF', notification='#FF3048')
+        device_controls = dict(usb='#29B9FF', wifi='#CB8AFF', clean='#FFD43B', open='#687BFF', notification='#FF3048', assistant='#39C9C4')
         roles = device_controls.copy()
         roles.update(answer=colors[-1], decline='#FFA5AB', hangup='#FF7E89')
         for role, color in roles.items():

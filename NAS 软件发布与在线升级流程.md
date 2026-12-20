@@ -22,7 +22,7 @@ Windows NAS 根目录：
 ```text
 Codex软件升级仓库\rabbit-phone-control\
 ├─ latest-windows-x64.json
-└─ releases\2.86\windows-x64\手机控制专家2.86-windows-x64.zip
+└─ releases\2.87\windows-x64\手机控制专家2.87-windows-x64.zip
 ```
 
 版本清单包含产品标识、版本、平台、入口程序、包路径、字节数、SHA-256、发布时间和版本说明。各软件应遵守同一清单协议；具体字段以技能附带的 `references/update-protocol.md` 为准。

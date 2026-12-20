@@ -543,6 +543,11 @@ class NotificationWorker(QThread):
                 return "" if value in ("null", "None", "<null>") else value[:500]
             title_text = clean(title)
             body_text = clean(text)
+            # Android may post a keyboard-layout prompt for scrcpy's HID device.
+            if package_name == 'android' and re.fullmatch(
+                r'配置[\s“”"‘’\'「」]*scrcpy[\s“”"‘’\'「」]*', title_text, re.IGNORECASE
+            ):
+                continue
             # dumpsys also exposes contentless persistent service records that
             # may be folded under Android's "More notifications" section.
             if not title_text and not body_text:
@@ -1477,8 +1482,62 @@ class PhoneControlApp(RabbitWindowMixin, QWidget):
             self.activate_projection_windows((device_id,))
             return
         creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
-        self.scrcpy_processes[device_id] = subprocess.Popen(
-            [SCRCPY_PATH, "-S", "-s", device_id], creationflags=creationflags)
+        projection_env = os.environ.copy()
+        icon_dir = resource_path(os.path.join("assets", "projection-icon"))
+        if os.path.isfile(os.path.join(icon_dir, "scrcpy.png")):
+            projection_env["SCRCPY_ICON_DIR"] = icon_dir
+        # UHID forwards physical keyboard input to Android's input method.
+        # Keep scrcpy's default two-way clipboard synchronization enabled.
+        log = tempfile.TemporaryFile()
+        try:
+            process = subprocess.Popen(
+                [SCRCPY_PATH, "-S", "-s", device_id, "--keyboard=uhid"],
+                creationflags=creationflags, stderr=log, env=projection_env)
+        except OSError:
+            log.close()
+            raise
+        self.scrcpy_processes[device_id] = process
+
+        def check_keyboard_startup():
+            try:
+                if process.poll() is None or self.scrcpy_processes.get(device_id) is not process:
+                    return
+                log.seek(0)
+                error = log.read().decode("utf-8", errors="replace")
+                if "uhid" not in error.lower() or "error" not in error.lower():
+                    return
+                # Older devices may not permit UHID. SDK mode still supports
+                # keyboard shortcuts and clipboard paste.
+                self.scrcpy_processes[device_id] = subprocess.Popen(
+                    [SCRCPY_PATH, "-S", "-s", device_id, "--keyboard=sdk"],
+                    creationflags=creationflags, env=projection_env)
+                QMessageBox.information(
+                    self, "键盘输入", "此设备无法使用物理键盘模式，已切换为普通输入模式。\n"
+                    "中文可先在电脑复制，再在手机输入框中粘贴。")
+            finally:
+                log.close()
+
+        QTimer.singleShot(2500, check_keyboard_startup)
+
+    def wake_assistant(self, device_id):
+        def logic(did):
+            flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+            package = subprocess.run(
+                [ADB_PATH, "-s", did, "shell", "pm", "path", "com.miui.voiceassist"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=ADB_TIMEOUT, creationflags=flags)
+            if "package:" in package.stdout:
+                command = ["am", "start", "-a", "android.intent.action.ASSIST",
+                           "-p", "com.miui.voiceassist"]
+            else:
+                command = ["input", "keyevent", "KEYCODE_ASSIST"]
+            result = subprocess.run(
+                [ADB_PATH, "-s", did, "shell", *command],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=ADB_TIMEOUT, creationflags=flags)
+            if result.returncode or "Error:" in result.stdout or "Error type" in result.stdout:
+                raise RuntimeError(result.stderr.strip() or result.stdout.strip() or "助手键发送失败")
+        self._run_adb_async(logic, device_id)
 
     def clean_background(self, device_id, callback=None):
         def logic(did):
